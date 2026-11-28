@@ -1,5 +1,28 @@
 # Changelog
 
+## 4.7.0 (2026-11-29)
+
+The Touchque Mobile SDK 1.0.0 (the Mobile SDK feature is ON in production since 2026-11-28) and the live dashboard
+menu. Checked by an independent review against the mobile SDK sources and the dashboard's navigation, each finding
+challenged by a second agent (10 confirmed, all fixed).
+
+- touchque_pick_sdk product mobile: iOS (github.com/Touchque/touchque-ios, git tag 1.0.0; SPM from 1.0.0, CocoaPods
+  by git, not on trunk), Android (com.touchque:touchque-android 1.0.0, Maven Central), React Native
+  (@touchque/react-native 1.0.0, npm; the Expo plugin or, with the React Native CLI, the Podfile line), Flutter
+  (touchque_flutter 1.0.0, pub.dev; FlutterFragmentActivity, minSdk 26), each with its requirements.
+- touchque_generate_integration feature mobile_sdk takes platform: the platform README's own sections (before you
+  start, install, configure, enrol, approvals, push, the screens, errors) instead of the server SDK's phone-approval
+  material, and the rule that the app never holds the API key.
+- Touchque Device Risk for apps: product device_risk lists the iOS (TouchqueDeviceRisk, git tag 1.0.0) and Android
+  (com.touchque:touchque-device-risk-android 1.0.0) SDKs with the app flow and the "list your app" step.
+- get_touchque_docs and touchque_search_docs read the six mobile READMEs (ios, android, react-native, flutter,
+  device-risk-ios, device-risk-android), bundled from sdks ffb3fed; the server SDK bundles stay on the 6.0.0 release.
+  scripts/sync-bundled.js updates the mobile bundles only when given the mobile checkout as a second argument.
+- Dashboard paths follow the live menu: 2FA API → API keys / Webhooks / Action types / App user policy, Settings →
+  Modules (turning a feature on), dashboard → Usage; Reports → System log, Customer identity → Login setup (→ Apps),
+  dashboard → Mobile SDK; the stdio prompts' "Security Policy" page is 2FA API → App user policy.
+- Section titles numbered "## 2. Enrol ..." match without the number.
+
 ## 4.6.0 (2026-11-24)
 
 SDK 6.0.0: Touchque Device Risk is its own SDK family (sdks fc7a8c8). Registries checked 2026-11-24.

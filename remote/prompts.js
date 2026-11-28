@@ -15,7 +15,7 @@ const PROMPTS = [
 
 const COMMON = `Rules for this task:
 - The person's organization, role, features, keys and Touchque Login apps are in the server instructions; use them (touchque_whoami only if they are missing). If the person means another organization, touchque_use_organization.
-- Only build features that are ON. If one is OFF, stop and say an owner can turn it on in the dashboard (Organization → Features); do not write code for it.
+- Only build features that are ON. If one is OFF, stop and say an owner can turn it on in the dashboard (Settings → Modules); do not write code for it.
 - Read the person's code yourself before changing anything: the dependency file, the framework, where sign-in and the sensitive actions live, the style, the tests. Run their tests before you change anything.
 - Change only what the feature needs, in the project's own style; never reformat, rename or move existing code. Keep their existing sign-in and every existing route working, also when the Touchque keys are missing.
 - Put a guard after the route's own checks, take the user from the session, and turn on no SDK option nobody asked for (touchque_generate_integration gives the full contract).
@@ -58,7 +58,7 @@ ${COMMON}`;
   if (name === "add-touchque-login") {
     return `Add Touchque Login (hosted sign-in for the app's customers, OpenID Connect) to this app. ${lang}
 
-1. Touchque Login must be ON (server instructions). If it is OFF, stop and say how to turn it on. The tenant (issuer) and its apps are there too; if there is no tenant or no app, tell the person to create them in the dashboard (Touchque Login) and stop.
+1. Touchque Login must be ON (server instructions). If it is OFF, stop and say how to turn it on. The tenant (issuer) and its apps are there too; if there is no tenant or no app, tell the person to create them in the dashboard (Customer identity → Login setup) and stop.
 2. Read the app's code: its current sign-in, its routes and its base URL. Pick the Touchque Login app to use (ask if there are several).
 3. touchque_generate_integration with feature "touchque_login": sign-in redirect, callback with the authorization code and PKCE, the session, sign-out, with the tenant's issuer and the app's client ID. The client secret (for a confidential app) goes in the .env.
 4. Every redirect URI the code uses must be registered on the app: touchque_add_redirect_uri for a missing one (ask the person first).

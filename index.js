@@ -428,7 +428,7 @@ first real request 400s with "unknown_action" — this is the most common
 first-run failure and it looks like a bug in the integration, not a
 missing setup step. Always ask whether the action should be "critical"
 (forces number matching) and whether a passkey should be required for it
-(Dashboard Security Policy) — don't assume.
+(dashboard → 2FA API → App user policy → Passkeys) — don't assume.
 
 WEBHOOKS ARE OPTIONAL, not required. The default flow (requireTouchque /
 start+check+complete) needs no webhook at all — your route polls/retries
@@ -1012,8 +1012,8 @@ STEP 4 — ACTION TYPE & POLICY CHECK (skip this and the integration WILL fail o
   → Ask whether this action should be "critical" (forces number matching,
     refuses recovery codes and offline time-based codes — appropriate for
     money movement, not for a low-stakes preference change) and whether a
-    passkey should be REQUIRED for it (set in the Dashboard's Security
-    Policy page, not from code). Don't guess at "critical" — ask.
+    passkey should be REQUIRED for it (set in the dashboard → 2FA API →
+    App user policy → Passkeys, not from code). Don't guess at "critical" — ask.
   → If the user needs offline/no-internet approval (kiosks, poor signal),
     stop and use the configure_offline_sign prompt instead/in addition —
     it has its own separate Dashboard prerequisite.
@@ -1150,9 +1150,9 @@ do not guess a filename or invent a component that doesn't exist.
 ═══════════════════════════════════════════════════
 PREREQUISITE — DASHBOARD POLICY
 ═══════════════════════════════════════════════════
-→ Offline Sign must be turned on for the integration in the Touchque
-  Dashboard's Security Policy page first ("Offline sign"). For critical
-  actions it must also be explicitly allowed there, and \`details\` becomes
+→ Offline Sign must be turned on for the integration in the dashboard →
+  2FA API → App user policy → Offline first ("Offline sign (QR + code)"). For
+  critical actions "Allow offline sign for critical actions" must also be on there, and \`details\` becomes
   required on every challenge. Tell the user to check this before anything
   else — a correct integration still fails with \`offline_disabled\` if this
   toggle is off.

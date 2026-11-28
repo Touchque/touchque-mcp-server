@@ -2,7 +2,9 @@
 // Regenerates bundled/<lang>/ from the SDK sources so the docs and types an AI assistant reads are exactly what
 // the released SDKs ship. Run it whenever an SDK's public API or README changes:
 //
-//   node scripts/sync-bundled.js [path/to/sdks]      (default: ../sdks, the monorepo layout)
+//   node scripts/sync-bundled.js [path/to/sdks] [path/to/mobile-sdks]
+//   (default: ../sdks, the monorepo layout; the mobile READMEs only when the second path is given, since the mobile
+//   SDKs release on their own)
 //
 // Each bundle is a concatenation of the listed source files (see README "Local development"). Small files go in
 // verbatim. The relay routers are large and mostly private route handlers, so only their public part (module docs,
@@ -14,6 +16,11 @@ const fs = require("fs");
 const path = require("path");
 
 const SDKS = path.resolve(process.argv[2] || path.join(__dirname, "..", "..", "sdks"));
+// The mobile SDKs release on their own: their READMEs may come from a later checkout of the monorepo than the
+// server SDKs (node scripts/sync-bundled.js <server release checkout> <mobile release checkout>).
+// Without the second argument the mobile bundles are left as they are, so a server-SDK sync cannot overwrite them
+// with an older checkout's READMEs.
+const MOBILE_SDKS = process.argv[3] ? path.resolve(process.argv[3]) : null;
 const OUT = path.join(__dirname, "..", "bundled");
 
 const read = (...p) => {
@@ -534,4 +541,15 @@ write("java", "types.java", [
 
 // The browser SDKs (remote server: get_touchque_docs language "web" / "react", and the docs search).
 write("web", "sdk-documentation.md", read("touchque-web", "README.md"));
+
+// mobile: the 2FA Mobile SDK (the company's own app approves) and Touchque Device Risk for apps; READMEs only.
+const readMobile = (...p) => {
+  const file = path.join(MOBILE_SDKS, ...p);
+  if (!fs.existsSync(file)) throw new Error(`missing mobile SDK source: ${file}`);
+  return fs.readFileSync(file, "utf8");
+};
+if (!MOBILE_SDKS) console.log("mobile bundles left as they are (pass the mobile release checkout as a second argument to update them)");
+for (const [dir, repo] of !MOBILE_SDKS ? [] : [["ios", "touchque-ios"], ["android", "touchque-android"], ["react-native", "touchque-react-native"], ["flutter", "touchque-flutter"], ["device-risk-ios", "touchque-device-risk-ios"], ["device-risk-android", "touchque-device-risk-android"]]) {
+  write(dir, "sdk-documentation.md", readMobile(repo, "README.md"));
+}
 write("react", "sdk-documentation.md", read("touchque-react", "README.md"));

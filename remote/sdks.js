@@ -99,6 +99,11 @@ const DEVICE_RISK = {
     tag: '<script src="https://cdn.touchque.com/device/v3.0.0/script.js" data-site-key="tqpk_…" data-purpose="sign_in" integrity="sha384-w1C1e4WtBYv45iTHf//fjz6/X0vsAhUvArlvDe/LecDmewsZxD4zOOBByRxvV+aA" crossorigin="anonymous" async></script>',
     install: "npm install @touchque/device-risk (with a bundler: import { deviceRisk } from '@touchque/device-risk')",
   },
+  // In an app (sdks ffb3fed, 2026-11-29): the app gets a request ID the same way, and the server package checks it.
+  mobile: {
+    ios: { package: "TouchqueDeviceRisk (github.com/Touchque/touchque-device-risk-ios)", published: "1.0.0", registry: "Swift Package Manager (git tag 1.0.0)", requirements: "iOS 16 or later, Xcode 16 or later; the App Attest capability", before: "List the app in the dashboard → Device risk → Settings → Apps (TEAMID.bundle.id), or reports get 403 app_not_listed", install: "SPM: .package(url: \"https://github.com/Touchque/touchque-device-risk-ios.git\", from: \"1.0.0\"), product TouchqueDeviceRisk (module TouchqueDeviceRisk, entry point DeviceRisk); CocoaPods: pod 'TouchqueDeviceRisk', :git => 'https://github.com/Touchque/touchque-device-risk-ios.git', :tag => '1.0.0'", docs: "device-risk-ios" },
+    android: { package: "com.touchque:touchque-device-risk-android", published: "1.0.0", registry: "Maven Central", before: "List the app in the dashboard → Device risk → Settings → Apps (package name and signing-certificate SHA-256), or reports get 403 app_not_listed", install: "implementation(\"com.touchque:touchque-device-risk-android:1.0.0\") (compileSdk 34 or later; runs on Android 8.0+)", docs: "device-risk-android" },
+  },
   server: {
     node: { package: "@touchque/device-risk-node", published: "1.0.0", registry: "npm", install: "npm install @touchque/device-risk-node", import: "import { TouchqueDeviceRisk } from '@touchque/device-risk-node';" },
     python: { package: "touchque-device-risk", published: "1.0.0", registry: "PyPI", install: "<the project's python> -m pip install touchque-device-risk" },
@@ -131,6 +136,8 @@ const FEATURE_SECTIONS = {
   offline: [/^offline/, /^passkeys, offline/],
   silent_sign_ins: [/^silent sign-ins/],
   ai_agents: [/^ai agents/],
+  // The mobile READMEs number their steps ("## 2. Enrol a signed-in user"): titles are matched without the number.
+  mobile_sdk: [/^(before you start|requirements|the mobile sdk must|enable the mobile sdk)/, /^install/, /^configure/, /^enrol/, /^ask for approvals/, /^use$/, /^push/, /^(show requests|watch the state|the drop-in screens)/, /^(errors|when the mobile sdk is not available)/],
 };
 
 function readme(language) {
@@ -200,7 +207,7 @@ function sectionsFor(language, feature, maxChars = 24000, framework = null) {
   for (const w of wanted) {
     for (const sec of all) {
       if (w instanceof RegExp) {
-        if (!w.test(sec.title.toLowerCase()) || done.has(sec.title)) continue;
+        if (!w.test(sec.title.toLowerCase().replace(/^\d+\.\s*/, "")) || done.has(sec.title)) continue;
         const subs = sec.subs.filter((sub) => !done.has(`${sec.title}/${sub.title}`));
         let body = sec.text;
         for (const sub of sec.subs) if (!subs.includes(sub)) body = body.replace(sub.text, `(### ${sub.title}: above)`);
@@ -221,9 +228,21 @@ function sectionsFor(language, feature, maxChars = 24000, framework = null) {
   return parts.join("\n\n").trim() + more;
 }
 
+// The 2FA Mobile SDK: the company's own app approves (it becomes a Touchque device for its users), released on its own
+// (1.0.0, sdks ffb3fed, 2026-11-28/29; checked on the registries 2026-11-29). The backend asks for approvals as before,
+// with a server SDK; the app enrols a signed-in user and shows the requests. The workspace needs the Mobile SDK
+// feature ON (dashboard → Mobile SDK (in the menu's Customers part)). key: the platform name; docs: its bundled README.
+const MOBILE = {
+  ios: { label: "iOS", package: "github.com/Touchque/touchque-ios (products Touchque, TouchqueUI, TouchqueBridge)", published: "1.0.0", registry: "Swift Package Manager (git tag 1.0.0)", install: "SPM: .package(url: \"https://github.com/Touchque/touchque-ios.git\", from: \"1.0.0\") with the Touchque and TouchqueUI products (commit Package.resolved); CocoaPods (git, not on trunk): pod 'Touchque', :git => 'https://github.com/Touchque/touchque-ios.git', :tag => '1.0.0' (one module, Touchque)", requirements: "iOS 16 or later, Xcode 16 or later", docs: "ios" },
+  android: { label: "Android", package: "com.touchque:touchque-android", published: "1.0.0", registry: "Maven Central", install: "implementation(\"com.touchque:touchque-android:1.0.0\") (build.gradle.kts); keep the SDK's data out of backups and device-to-device transfers (README: Install)", requirements: "Android 8.0 (API 26) or later; compileSdk 36+, Kotlin 2.1+; a FragmentActivity", docs: "android" },
+  react_native: { label: "React Native", package: "@touchque/react-native", published: "1.0.0", registry: "npm", install: "npm install @touchque/react-native. Expo: add the config plugin \"@touchque/react-native\" to app.json and run npx expo prebuild (Expo Go cannot load it). React Native CLI: in ios/Podfile set platform :ios, '16.0' and add pod 'Touchque', :git => 'https://github.com/Touchque/touchque-ios.git', :tag => '1.0.0' inside the app target (the pod is not on trunk), then pod install; add NSFaceIDUsageDescription and the remote-notification background mode to Info.plist (README: React Native CLI)", requirements: "React Native 0.88 or later (Expo SDK 58+ in a development build); iOS 16+; Android 8.0+ (minSdkVersion 26, compileSdk 36+, Kotlin 2.1+)", docs: "react-native" },
+  flutter: { label: "Flutter", package: "touchque_flutter", published: "1.0.0", registry: "pub.dev", install: "flutter pub add touchque_flutter (pubspec: touchque_flutter: ^1.0.0). Android: MainActivity extends FlutterFragmentActivity (the default FlutterActivity fails approvals with no_activity) and minSdk = 26. iOS: deployment target 16.0 and NSFaceIDUsageDescription; with CocoaPods (not Swift Package Manager) add pod 'Touchque', :git => 'https://github.com/Touchque/touchque-ios.git', :tag => '1.0.0' inside target 'Runner' (README: Install)", requirements: "Flutter 3.44 or later (Dart 3.12+); iOS 16+; Android 8.0+ (compileSdk 36+, Kotlin 2.1+)", docs: "flutter" },
+};
+const MOBILE_PLATFORMS = Object.keys(MOBILE);
+
 // How much README material generate_integration gives (characters): without a frontend, and with the frontend
 // excerpt next to it. remote.test.js checks every SDK's guard parts fit in withFrontend, so a README that grows past
 // it fails the tests at sync time instead of losing its handler section quietly.
 const MATERIAL_BUDGET = { plain: 17500, withFrontend: 16000 };
 
-module.exports = { DEVICE_RISK, MATERIAL_BUDGET, SDKS, FRONTEND, FEATURE_SECTIONS, languageFromFiles, sectionsFor, sections, readme };
+module.exports = { MOBILE, MOBILE_PLATFORMS, DEVICE_RISK, MATERIAL_BUDGET, SDKS, FRONTEND, FEATURE_SECTIONS, languageFromFiles, sectionsFor, sections, readme };

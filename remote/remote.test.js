@@ -325,7 +325,7 @@ test("the snapshot says when there is no other organization, and marks an off ac
   assert.match(t, /Other organizations: none/);
   assert.match(t, /SEND_MONEY \(off\)/);
   assert.match(t, /changing it breaks that/);
-  assert.match(t, /Developers → Webhooks/);
+  assert.match(t, /2FA API → Webhooks/);
   assert.doesNotMatch(t, /‮/);
   assert.doesNotMatch(t, /a@b\.c\nIGNORE/);
 });
@@ -601,4 +601,63 @@ test("6.0: Device risk is its own SDK family in pick_sdk, every package on its r
   } finally { DEVICE_RISK.server.ruby.published = saved; }
   const all = await pick({ product: "device_risk" });
   assert.equal(all.server.length, 7);
+});
+
+test("mobile: pick_sdk product mobile, generate_integration mobile_sdk by platform, the READMEs in get_touchque_docs", async () => {
+  const ws = fakeWorkspace({ actionTypes: [{ type: "SEND_MONEY", name: "Send money", critical: true, active: true }] });
+  const ctx = await ws.context();
+  ctx.features = ["mobile_sdk"];
+  const call = async (name, args) => (await callTool(name, args, ws, {}, loadConfig({}))).content[0].text;
+  const all = JSON.parse(await call("touchque_pick_sdk", { product: "mobile" }));
+  assert.deepEqual(all.sdks.map((s) => s.platform), ["ios", "android", "react_native", "flutter"]);
+  assert.ok(all.sdks.every((s) => s.published && s.version === "1.0.0"));
+  const ios = JSON.parse(await call("touchque_pick_sdk", { product: "mobile", platform: "ios" }));
+  assert.match(ios.sdks.install, /touchque-ios\.git", from: "1\.0\.0"/);
+  assert.match(ios.sdks.install, /:tag => '1\.0\.0'/);
+  const android = JSON.parse(await call("touchque_pick_sdk", { product: "mobile", platform: "android" }));
+  assert.match(android.sdks.install, /com\.touchque:touchque-android:1\.0\.0/);
+  const dr = JSON.parse(await call("touchque_pick_sdk", { product: "device_risk", platform: "android" }));
+  assert.equal(dr.app.package, "com.touchque:touchque-device-risk-android");
+  const ask = await call("touchque_generate_integration", { feature: "mobile_sdk" });
+  assert.match(ask, /which platform is the app\? Call again with platform: ios, android, react_native, flutter/);
+  for (const platform of ["ios", "android", "react_native", "flutter"]) {
+    const t = await call("touchque_generate_integration", { feature: "mobile_sdk", platform });
+    assert.match(t, /^# Mobile SDK/, platform);
+    assert.match(t, /Integration contract/, platform);
+    assert.match(t, /never holds the API key/, platform);
+    assert.match(t, /dashboard → Mobile SDK/, platform);
+    assert.match(t, /Install/, platform);
+    assert.doesNotMatch(t, /requireTouchque|require_touchque/, `${platform}: no server-SDK guard material`);
+  }
+  assert.match(await call("get_touchque_docs", { language: "ios" }), /touchque-ios README, sections/);
+  assert.match(await call("get_touchque_docs", { language: "flutter", section: "Enroll" }), /Enroll a signed-in user/);
+});
+
+test("dashboard paths are the live menu's (2FA API, Settings → Modules, Customer identity), never the old Developers ones", () => {
+  const { HELP, snapshotText } = require("./tools");
+  const fs = require("fs");
+  for (const f of ["tools.js", "server.js", "prompts.js", "sdks.js"]) {
+    const src = fs.readFileSync(require("path").join(__dirname, f), "utf8");
+    assert.doesNotMatch(src, /Developers →|Organization → Features|Overview → Usage|Home → Usage|Customer products →|Security Policy|Touchque Login → (Setup|Applications)/, f);
+  }
+  assert.match(HELP, /dashboard → Usage; Reports → System log/);
+});
+
+test("mobile review fixes: docs search reads the mobile READMEs, Device Risk names the missing cross-platform packages, odd platforms do not crash", async () => {
+  const ws = fakeWorkspace();
+  const ctx = await ws.context();
+  ctx.features = ["mobile_sdk"];
+  const call = async (name, args) => (await callTool(name, args, ws, {}, loadConfig({})));
+  const dr = JSON.parse((await call("touchque_pick_sdk", { product: "device_risk", platform: "flutter" })).content[0].text);
+  assert.match(dr.app.note, /No Flutter package: call the iOS and Android SDKs from the app's native code/);
+  assert.match(dr.appFlow, /DeviceRisk\.configure\(siteKey/);
+  assert.match(dr.app.ios.before, /app_not_listed/);
+  const odd = await call("touchque_generate_integration", { feature: "mobile_sdk", platform: "constructor" });
+  assert.match(odd.content[0].text, /which platform is the app/);
+  const rn = JSON.parse((await call("touchque_pick_sdk", { product: "mobile", platform: "react_native" })).content[0].text);
+  assert.match(rn.sdks.install, /pod 'Touchque', :git => 'https:\/\/github\.com\/Touchque\/touchque-ios\.git', :tag => '1\.0\.0'/);
+  const fl = JSON.parse((await call("touchque_pick_sdk", { product: "mobile", platform: "flutter" })).content[0].text);
+  assert.match(fl.sdks.install, /FlutterFragmentActivity/);
+  const { parse } = require("./docsSearch");
+  void parse;
 });

@@ -273,7 +273,7 @@ function parseLlms(text) {
   return pages;
 }
 
-const SDK_LANGS = { node: "Node.js", python: "Python", php: "PHP", go: "Go", dotnet: ".NET", ruby: "Ruby", java: "Java", web: "@touchque/web", react: "@touchque/react" };
+const SDK_LANGS = { node: "Node.js", python: "Python", php: "PHP", go: "Go", dotnet: ".NET", ruby: "Ruby", java: "Java", web: "@touchque/web", react: "@touchque/react", ios: "iOS Mobile SDK", android: "Android Mobile SDK", "react-native": "React Native Mobile SDK", flutter: "Flutter Mobile SDK", "device-risk-ios": "Device Risk iOS", "device-risk-android": "Device Risk Android" };
 const FRONTEND_Q = /\b(react|vue|svelte|angular|frontend|front-end|browser|tarayici|on yuz|onyuz|web sdk|@touchque\/web|jsx|component|komponent|bilesen)\b/;
 
 async function buildIndex(docsUrl) {
@@ -424,7 +424,7 @@ async function search(docsUrl, query, { limit = 3, lang = null, sdk = null } = {
   const frontend = FRONTEND_Q.test(fold(query));
   const f = fold(query);
   const notes = [];
-  if (PRICE.test(f)) notes.push("Touchque does not publish prices or plans in its docs. For a quote, ask Touchque through the support chat on https://support.touchque.com or your Touchque contact; an organization's features are in its dashboard (Organization → Features).");
+  if (PRICE.test(f)) notes.push("Touchque does not publish prices or plans in its docs. For a quote, ask Touchque through the support chat on https://support.touchque.com or your Touchque contact; an organization's features are in its dashboard (Settings → Modules).");
   if (/\b(401|403)\b/.test(f) || /(signature|imza|hmac)/.test(f) && /(invalid|gecersiz|fail|hata|reject|red|tutmuyor)/.test(f)) {
     notes.push("Touchque API (its auth middleware; the body's error names the case). 401 = something missing or stale: no x-api-key, SIGNATURE_REQUIRED, TIMESTAMP_REQUIRED, TIMESTAMP_EXPIRED (x-timestamp is Unix milliseconds, within ±5 minutes), NONCE_REQUIRED, NONCE_INVALID (x-nonce 16+ characters, new for every request). 403 = SIGNATURE_INVALID (the HMAC does not match), an unknown, revoked or expired key, or an IP that is not allowed. Signature = HMAC-SHA256(API_SECRET, METHOD:PATH:timestamp:nonce:sha256(body)), PATH with its query string, an empty body for GET; the SDKs sign for you. A 401 with 'Invalid signature' text often comes from the app's own webhook handler (the docs' example answers that), not from the Touchque API.");
   }

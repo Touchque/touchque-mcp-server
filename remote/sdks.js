@@ -99,10 +99,26 @@ const DEVICE_RISK = {
     tag: '<script src="https://cdn.touchque.com/device/v3.0.0/script.js" data-site-key="tqpk_…" data-purpose="sign_in" integrity="sha384-w1C1e4WtBYv45iTHf//fjz6/X0vsAhUvArlvDe/LecDmewsZxD4zOOBByRxvV+aA" crossorigin="anonymous" async></script>',
     install: "npm install @touchque/device-risk (with a bundler: import { deviceRisk } from '@touchque/device-risk')",
   },
-  // In an app (sdks ffb3fed, 2026-11-29): the app gets a request ID the same way, and the server package checks it.
+  // In the company's own app: Touchque Device Risk for iOS and for Android 1.0.0, published 2026-11-29. Install lines
+  // and requirements from their READMEs at sdks ffb3fed (bundled as device-risk-ios / device-risk-android). The app
+  // gets a request ID and the server package checks it as for a page; the four app-only codes are shadow for now.
   mobile: {
-    ios: { package: "TouchqueDeviceRisk (github.com/Touchque/touchque-device-risk-ios)", published: "1.0.0", registry: "Swift Package Manager (git tag 1.0.0)", requirements: "iOS 16 or later, Xcode 16 or later; the App Attest capability", before: "List the app in the dashboard → Device risk → Settings → Apps (TEAMID.bundle.id), or reports get 403 app_not_listed", install: "SPM: .package(url: \"https://github.com/Touchque/touchque-device-risk-ios.git\", from: \"1.0.0\"), product TouchqueDeviceRisk (module TouchqueDeviceRisk, entry point DeviceRisk); CocoaPods: pod 'TouchqueDeviceRisk', :git => 'https://github.com/Touchque/touchque-device-risk-ios.git', :tag => '1.0.0'", docs: "device-risk-ios" },
-    android: { package: "com.touchque:touchque-device-risk-android", published: "1.0.0", registry: "Maven Central", before: "List the app in the dashboard → Device risk → Settings → Apps (package name and signing-certificate SHA-256), or reports get 403 app_not_listed", install: "implementation(\"com.touchque:touchque-device-risk-android:1.0.0\") (compileSdk 34 or later; runs on Android 8.0+)", docs: "device-risk-android" },
+    ios: {
+      package: "TouchqueDeviceRisk (github.com/Touchque/touchque-device-risk-ios)", published: "1.0.0", registry: "Swift Package Manager (git tag 1.0.0)",
+      install: "SPM: .package(url: \"https://github.com/Touchque/touchque-device-risk-ios.git\", from: \"1.0.0\") and .product(name: \"TouchqueDeviceRisk\", package: \"touchque-device-risk-ios\") in the app target (Xcode: File → Add Package Dependencies…, that URL, product TouchqueDeviceRisk); CocoaPods (git, not on trunk): pod 'TouchqueDeviceRisk', :git => 'https://github.com/Touchque/touchque-device-risk-ios.git', :tag => '1.0.0'",
+      import: "import TouchqueDeviceRisk (entry point DeviceRisk)",
+      requirements: "iOS 16 or later, Xcode 16 or later (Swift 5.9+), no dependencies; the App Attest capability on the app target (Xcode → Signing & Capabilities)",
+      before: "List the app in the dashboard → Device risk → Settings → Apps as TEAMID.bundle.id (Accept development builds only while testing builds signed for development), or reports get 403 app_not_listed",
+      docs: "device-risk-ios",
+    },
+    android: {
+      package: "com.touchque:touchque-device-risk-android", published: "1.0.0", registry: "Maven Central",
+      install: "implementation(\"com.touchque:touchque-device-risk-android:1.0.0\") in build.gradle.kts (mavenCentral() in settings.gradle.kts dependencyResolutionManagement.repositories)",
+      import: "import com.touchque.devicerisk.TouchqueDeviceRisk (Purpose and TouchqueDeviceRiskException are in the same package)",
+      requirements: "Android 8.0 (API 26) or later; the app compiles against API 34 or later (compileSdk = 34)",
+      before: "List the app in the dashboard → Device risk → Settings → Apps: its package name and the SHA-256 of its signing certificates (the Play app signing key and the upload key, 1 to 5), or reports get 403 app_not_listed",
+      docs: "device-risk-android",
+    },
   },
   server: {
     node: { package: "@touchque/device-risk-node", published: "1.0.0", registry: "npm", install: "npm install @touchque/device-risk-node", import: "import { TouchqueDeviceRisk } from '@touchque/device-risk-node';" },

@@ -661,3 +661,78 @@ test("mobile review fixes: docs search reads the mobile READMEs, Device Risk nam
   const { parse } = require("./docsSearch");
   void parse;
 });
+
+test("4.7.1: device_risk gives the iOS and Android SDKs (install lines and requirements from their READMEs) and the app flow", async () => {
+  const ws = fakeWorkspace();
+  const pick = async (args) => JSON.parse((await callTool("touchque_pick_sdk", args, ws, {}, loadConfig({}))).content[0].text);
+  const readmeOf = (name) => require("fs").readFileSync(require("path").join(__dirname, "..", "bundled", name, "sdk-documentation.md"), "utf8");
+  const all = await pick({ product: "device_risk" });
+  assert.deepEqual(Object.keys(all.app), ["ios", "android"]);
+  for (const p of ["ios", "android"]) {
+    const a = all.app[p];
+    assert.equal(a.platform, p);
+    assert.equal(a.published, true, p);
+    assert.equal(a.version, "1.0.0", p);
+    for (const k of ["package", "registry", "install", "import", "requirements", "before"]) assert.ok(a[k], `${p} ${k}`);
+    assert.match(a.before, /dashboard → Device risk → Settings → Apps/, p);
+    assert.match(a.before, /403 app_not_listed/, p);
+    assert.equal(a.docs, `get_touchque_docs language "device-risk-${p}"`);
+  }
+  const { ios, android } = all.app;
+  assert.equal(ios.package, "TouchqueDeviceRisk (github.com/Touchque/touchque-device-risk-ios)");
+  assert.equal(ios.registry, "Swift Package Manager (git tag 1.0.0)");
+  assert.equal(android.package, "com.touchque:touchque-device-risk-android");
+  assert.equal(android.registry, "Maven Central");
+  // The install lines are the READMEs' own (bundled from sdks ffb3fed), word for word.
+  const iosReadme = readmeOf("device-risk-ios");
+  for (const line of [
+    '.package(url: "https://github.com/Touchque/touchque-device-risk-ios.git", from: "1.0.0")',
+    '.product(name: "TouchqueDeviceRisk", package: "touchque-device-risk-ios")',
+    "pod 'TouchqueDeviceRisk', :git => 'https://github.com/Touchque/touchque-device-risk-ios.git', :tag => '1.0.0'",
+    "import TouchqueDeviceRisk",
+  ]) {
+    assert.ok(`${ios.install} ${ios.import}`.includes(line), `iOS answer: ${line}`);
+    assert.ok(iosReadme.includes(line), `iOS README: ${line}`);
+  }
+  const androidReadme = readmeOf("device-risk-android");
+  const gradle = 'implementation("com.touchque:touchque-device-risk-android:1.0.0")';
+  assert.ok(android.install.includes(gradle));
+  assert.ok(androidReadme.includes(gradle));
+  assert.match(android.import, /^import com\.touchque\.devicerisk\.TouchqueDeviceRisk/);
+  // The requirements say what the READMEs say.
+  assert.match(iosReadme, /iOS 16\+, Xcode 16 or later \(Swift 5\.9\+\)/);
+  assert.match(ios.requirements, /^iOS 16 or later, Xcode 16 or later \(Swift 5\.9\+\)/);
+  assert.match(iosReadme, /Add the \*\*App Attest\*\* capability to your app target/);
+  assert.match(ios.requirements, /the App Attest capability on the app target/);
+  assert.match(androidReadme, /must compile against API 34 or later \(`compileSdk = 34`\); it can run\non Android 8\.0 \(API 26\) and later/);
+  assert.equal(android.requirements, "Android 8.0 (API 26) or later; the app compiles against API 34 or later (compileSdk = 34)");
+  // The flow: list the app first, configure at launch (it throws on iOS), identify(purpose) on the four purposes,
+  // the requestId to the server's same check as a page, the App Attest capability on iOS.
+  const f = all.appFlow;
+  assert.match(f, /1\) List the app first in the dashboard → Device risk → Settings → Apps/);
+  assert.match(f, /403 app_not_listed/);
+  assert.match(f, /iOS: add the App Attest capability to the app target/);
+  assert.match(f, /At launch, configure/);
+  assert.match(f, /try DeviceRisk\.configure\(siteKey: "tqpk_…"\)[^;]*it throws/);
+  assert.match(f, /TouchqueDeviceRisk\.configure\(this, siteKey = "tqpk_…"\) in Application\.onCreate/);
+  assert.match(f, /On sign-in, sign-up, password reset or approval, identify\(purpose\)/);
+  assert.match(iosReadme, /`\.signIn` \(default\), `\.signUp`, `\.passwordReset`, `\.approval`/);
+  assert.match(f, /DeviceRisk\.identify\(purpose: \.signIn\) \(or \.signUp, \.passwordReset, \.approval\)/);
+  assert.match(f, /TouchqueDeviceRisk\.identify\(Purpose\.SIGN_IN\) \(or SIGN_UP, PASSWORD_RESET, APPROVAL\)/);
+  assert.match(f, /Send its requestId to your server/);
+  assert.match(f, /same check as for a web page \(deviceRisk\.check\(requestId/);
+  assert.match(f, /device_identification_missing/);
+  assert.match(f, /in shadow for now/);
+  // One native platform: that SDK alone, named; a cross-platform framework: both, with the note.
+  const one = await pick({ product: "device_risk", platform: "ios", language: "go" });
+  assert.equal(one.app.platform, "ios");
+  assert.equal(one.app.version, "1.0.0");
+  assert.equal(one.server.package, "github.com/Touchque/touchque-device-risk-go");
+  const rn = await pick({ product: "device_risk", platform: "react_native" });
+  assert.deepEqual(Object.keys(rn.app), ["ios", "android", "note"]);
+  assert.match(rn.app.note, /^No React Native package: call the iOS and Android SDKs from the app's native code/);
+  // The tool description, the help and the server instructions name them.
+  assert.match(TOOLS.find((t) => t.name === "touchque_pick_sdk").description, /the iOS and Android SDKs for the company's own app/);
+  assert.match(require("./tools").HELP, /installs of the company's own iOS and Android app/);
+  assert.match(require("./server").ROUTING, /Device risk: recognises browsers on sign-in pages and app installs \(iOS, Android\)/);
+});

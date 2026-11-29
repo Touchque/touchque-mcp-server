@@ -1,5 +1,22 @@
 # Changelog
 
+## 4.7.1 (2026-11-29)
+
+Touchque Device Risk for iOS 1.0.0 and for Android 1.0.0 (published 2026-11-29) in full in touchque_pick_sdk
+product device_risk. The install lines and requirements are taken from the two READMEs at sdks ffb3fed.
+
+- Each phone SDK has package, published and version, registry, install, import, requirements, the "list your app"
+  step and its README handle, the same fields as a server package. iOS: SPM from 1.0.0 with the TouchqueDeviceRisk
+  product, CocoaPods by git tag (not on trunk); iOS 16+, Xcode 16+, the App Attest capability. Android:
+  com.touchque:touchque-device-risk-android 1.0.0 from Maven Central; Android 8.0 (API 26)+, compileSdk 34+.
+  platform ios or android gives that SDK alone; React Native and Flutter get both, with the native-code note.
+- The app flow, step by step: list the app first in the dashboard → Device risk → Settings → Apps (until then,
+  403 app_not_listed); the App Attest capability on iOS; configure at launch (it throws on iOS); identify(purpose)
+  on sign-in, sign-up, password reset or approval; the requestId goes to the server, which runs the same check
+  as for a web page; no requestId on any error. The four app-only codes are in shadow for now.
+- The tool description, the help and the server instructions say Device risk also recognises installs of the
+  company's own iOS and Android app.
+
 ## 4.7.0 (2026-11-29)
 
 The Touchque Mobile SDK 1.0.0 (the Mobile SDK feature is ON in production since 2026-11-28) and the live dashboard

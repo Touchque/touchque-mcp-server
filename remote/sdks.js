@@ -92,12 +92,15 @@ const FRONTEND = [
 // paid add-on, off until the workspace turns it on (dashboard → Device risk). The browser tag gives every visitor a
 // visitor ID and a request ID; the server package checks it (deviceRisk.check(requestId, { event, externalUsername })
 // → stepUp). Each server package has its own client and does not need the 2FA SDK. published: what the registry serves
-// (checked 2026-11-24: all seven 1.0.0, the gem last), null while one is not there yet.
+// (checked 2026-11-29: all seven 1.1.0, released 2026-11-26 with botCheck; npm @touchque/device-risk 3.2.0), null while
+// one is not there yet. The tag's integrity is npm 3.2.0's dist/device-sri.json, and it equals the sha384 of what
+// cdn.touchque.com/device/v3.2.0/script.js serves (checked 2026-11-29, plain, gzip and brotli). botCheck: each server
+// package's call for POST /device-risk/bot-check, from its README at the 1.1.0 release (sdks dd34dfb).
 const DEVICE_RISK = {
   browser: {
-    package: "@touchque/device-risk", published: "3.0.0",
-    tag: '<script src="https://cdn.touchque.com/device/v3.0.0/script.js" data-site-key="tqpk_…" data-purpose="sign_in" integrity="sha384-w1C1e4WtBYv45iTHf//fjz6/X0vsAhUvArlvDe/LecDmewsZxD4zOOBByRxvV+aA" crossorigin="anonymous" async></script>',
-    install: "npm install @touchque/device-risk (with a bundler: import { deviceRisk } from '@touchque/device-risk')",
+    package: "@touchque/device-risk", published: "3.2.0",
+    tag: '<script src="https://cdn.touchque.com/device/v3.2.0/script.js" data-site-key="tqpk_…" data-purpose="sign_in" integrity="sha384-W4fDOU520pMZhTG5nAmoccOLITzNtbZbLoBaIi8A4IW2odD/TrpWMc5LSGYdHnV+" crossorigin="anonymous" async></script>',
+    install: "npm install @touchque/device-risk@^3.2.0 (with a bundler: import { deviceRisk } from '@touchque/device-risk')",
   },
   // In the company's own app: Touchque Device Risk for iOS and for Android 1.0.0, published 2026-11-29. Install lines
   // and requirements from their READMEs at sdks ffb3fed (bundled as device-risk-ios / device-risk-android). The app
@@ -121,13 +124,34 @@ const DEVICE_RISK = {
     },
   },
   server: {
-    node: { package: "@touchque/device-risk-node", published: "1.0.0", registry: "npm", install: "npm install @touchque/device-risk-node", import: "import { TouchqueDeviceRisk } from '@touchque/device-risk-node';" },
-    python: { package: "touchque-device-risk", published: "1.0.0", registry: "PyPI", install: "<the project's python> -m pip install touchque-device-risk" },
-    go: { package: "github.com/Touchque/touchque-device-risk-go", published: "1.0.0", registry: "Go modules", install: "go get github.com/Touchque/touchque-device-risk-go@v1.0.0 (Go 1.26 or newer)" },
-    php: { package: "touchque/device-risk", published: "1.0.0", registry: "Packagist", install: "composer require touchque/device-risk", import: "use Touchque\\DeviceRisk\\TouchqueDeviceRisk;" },
-    dotnet: { package: "Touchque.DeviceRisk", published: "1.0.0", registry: "NuGet", install: "dotnet add package Touchque.DeviceRisk" },
-    java: { package: "com.touchque:touchque-device-risk", published: "1.0.0", registry: "Maven Central", install: "Gradle: implementation(\"com.touchque:touchque-device-risk:1.0.0\"); Maven: the same coordinates in a <dependency>" },
-    ruby: { package: "touchque-device-risk", published: "1.0.0", registry: "RubyGems", install: "bundle add touchque-device-risk" },
+    node: {
+      package: "@touchque/device-risk-node", published: "1.1.0", registry: "npm", install: "npm install @touchque/device-risk-node@^1.1.0", import: "import { TouchqueDeviceRisk } from '@touchque/device-risk-node';",
+      botCheck: "await deviceRisk.botCheck(req): the Express or Node request as it is (Fastify's request and Koa's ctx too; behind a proxy set Express's trust proxy, or pass botCheck(req, { ip })); other frameworks: botCheck({ ip, headers, method, url }) with headers as [name, value] pairs in the order received",
+    },
+    python: {
+      package: "touchque-device-risk", published: "1.1.0", registry: "PyPI", install: "<the project's python> -m pip install \"touchque-device-risk>=1.1.0\"",
+      botCheck: "device_risk.bot_check_wsgi(request.environ) (Flask; Django: request.META), bot_check_asgi(request.scope) (Starlette, FastAPI: it blocks, so run it with run_in_threadpool), or bot_check(ip, headers, method=, url=) with headers as [name, value] pairs in the order received; behind a proxy, pass ip= the visitor's address",
+    },
+    go: {
+      package: "github.com/Touchque/touchque-device-risk-go", published: "1.1.0", registry: "Go modules", install: "go get github.com/Touchque/touchque-device-risk-go@v1.1.0 (Go 1.26 or newer)",
+      botCheck: "dr.BotCheck(ctx, devicerisk.BotCheckRequestFrom(req, clientIP)) under a short context timeout (clientIP: the visitor's address as your proxy reports it; empty: req.RemoteAddr). net/http keeps no header order, so BotCheckRequestFrom sends them as a set; build Headers yourself when your edge gives the order",
+    },
+    php: {
+      package: "touchque/device-risk", published: "1.1.0", registry: "Packagist", install: "composer require \"touchque/device-risk:^1.1\"", import: "use Touchque\\DeviceRisk\\TouchqueDeviceRisk;",
+      botCheck: "$deviceRisk->botCheck(TouchqueDeviceRisk::botCheckRequestFromServer($request->server->all(), $request->ip())) in Laravel (plain PHP: botCheckRequestFromServer() reads $_SERVER; it never reads X-Forwarded-For, so pass the visitor's address your framework trusts), or botCheck(['ip' => ..., 'headers' => [[name, value], ...], 'method' => ..., 'url' => ...])",
+    },
+    dotnet: {
+      package: "Touchque.DeviceRisk", published: "1.1.0", registry: "NuGet", install: "dotnet add package Touchque.DeviceRisk",
+      botCheck: "await dr.BotCheckAsync(new BotCheckRequest { Ip, Headers, Method, Url }) (ASP.NET Core: Ip from ctx.Connection.RemoteIpAddress, with UseForwardedHeaders() behind a load balancer; HeaderOrderKnown stays false unless the headers are in the order the visitor sent them)",
+    },
+    java: {
+      package: "com.touchque:touchque-device-risk", published: "1.1.0", registry: "Maven Central", install: "Gradle: implementation(\"com.touchque:touchque-device-risk:1.1.0\"); Maven: the same coordinates in a <dependency>",
+      botCheck: "dr.botCheck(BotCheckRequest.builder().ip(...).method(...).url(...).header(name, value)….build()): one header(name, value) per header line in the order received (unorderedHeaders(map) for a map without order); it runs on the request path, so keep the client's timeout short",
+    },
+    ruby: {
+      package: "touchque-device-risk", published: "1.1.0", registry: "RubyGems", install: "bundle add touchque-device-risk --version \"~> 1.1\" (Gemfile: gem \"touchque-device-risk\", \"~> 1.1\")",
+      botCheck: "dr.bot_check_rack(request.env) in Rails or Rack (it reads request.remote_ip: set your trusted proxies), or dr.bot_check(ip:, headers: [[name, value], ...], method:, url:)",
+    },
   },
 };
 

@@ -1,5 +1,29 @@
 # Changelog
 
+## 4.7.2 (2026-11-29)
+
+touchque_pick_sdk product device_risk catches up with the registries (each checked on 2026-11-29): the browser
+package @touchque/device-risk 3.2.0, and all seven Device Risk server packages 1.1.0 (released 2026-11-26 with
+botCheck). It said 3.0.0 and 1.0.0 before.
+
+- The browser tag loads cdn.touchque.com/device/v3.2.0/script.js with integrity
+  sha384-W4fDOU520pMZhTG5nAmoccOLITzNtbZbLoBaIi8A4IW2odD/TrpWMc5LSGYdHnV+. That is the value in npm 3.2.0's
+  dist/device-sri.json, the sha384 of the tag file in that tarball, and the sha384 of what the CDN serves at
+  script.js and device.js (plain, gzip and brotli). Install: npm install @touchque/device-risk@^3.2.0.
+- Node, Python, Go, PHP, .NET, Ruby and Java at 1.1.0: npm, PyPI, Go modules, Packagist, NuGet, RubyGems and Maven
+  Central all serve it. The install lines ask for 1.1 or later: go get ...@v1.1.0, Gradle and Maven 1.1.0, npm
+  @^1.1.0, pip ">=1.1.0", composer ^1.1, bundle add --version "~> 1.1" (pip and bundle add keep an installed 1.0.0
+  without a floor). dotnet add package already takes the latest.
+- botCheck: each server package names its own call for POST /device-risk/bot-check (the Node or Express request,
+  WSGI or ASGI in Python, BotCheckRequestFrom in Go, botCheckRequestFromServer in PHP, BotCheckAsync in .NET,
+  bot_check_rack in Ruby, BotCheckRequest.builder in Java), from its README at the 1.1.0 release (sdks dd34dfb).
+  The answer explains it once: for requests that never run the page's tag, from the IP and headers alone; the bot's
+  identity verified, unverified (a spoofed name) or claimed; suggestion is advice in shadow that Touchque never
+  enforces; credentials and cookies go with empty values; its own budget per workspace. The tool description names
+  check and botCheck.
+- No bundled README changed: the bundled Device Risk READMEs are the iOS and Android ones (1.0.0, current), and the
+  server packages' READMEs are not bundled.
+
 ## 4.7.1 (2026-11-29)
 
 Touchque Device Risk for iOS 1.0.0 and for Android 1.0.0 (published 2026-11-29) in full in touchque_pick_sdk

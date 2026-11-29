@@ -585,8 +585,8 @@ test("6.0: Device risk is its own SDK family in pick_sdk, every package on its r
   const dr = await pick({ language: "node", product: "device_risk" });
   assert.equal(dr.server.package, "@touchque/device-risk-node");
   assert.equal(dr.server.published, true);
-  assert.match(dr.browser.tag, /cdn\.touchque\.com\/device\/v3\.0\.0\/script\.js/);
-  assert.match(dr.browser.tag, /integrity="sha384-w1C1e4WtBYv45iTHf\/\/fjz6\/X0vsAhUvArlvDe\/LecDmewsZxD4zOOBByRxvV\+aA"/);
+  assert.match(dr.browser.tag, /cdn\.touchque\.com\/device\/v3\.2\.0\/script\.js/);
+  assert.match(dr.browser.tag, /integrity="sha384-W4fDOU520pMZhTG5nAmoccOLITzNtbZbLoBaIi8A4IW2odD\/TrpWMc5LSGYdHnV\+"/);
   const java = await pick({ language: "java" });
   assert.equal(java.version, "6.0.0");
   assert.equal(java.next, undefined);
@@ -735,4 +735,52 @@ test("4.7.1: device_risk gives the iOS and Android SDKs (install lines and requi
   assert.match(TOOLS.find((t) => t.name === "touchque_pick_sdk").description, /the iOS and Android SDKs for the company's own app/);
   assert.match(require("./tools").HELP, /installs of the company's own iOS and Android app/);
   assert.match(require("./server").ROUTING, /Device risk: recognises browsers on sign-in pages and app installs \(iOS, Android\)/);
+});
+
+test("4.7.2: device_risk gives @touchque/device-risk 3.2.0 with the SRI npm publishes, every server package at 1.1.0, and botCheck", async () => {
+  const ws = fakeWorkspace();
+  const pick = async (args) => JSON.parse((await callTool("touchque_pick_sdk", args, ws, {}, loadConfig({}))).content[0].text);
+  const all = await pick({ product: "device_risk" });
+  // The tag: the integrity of npm 3.2.0's dist/device-sri.json, which is also the sha384 of the bytes
+  // cdn.touchque.com serves at /device/v3.2.0/script.js (checked 2026-11-29); the path is the package's version.
+  assert.equal(all.browser.package, "@touchque/device-risk");
+  assert.equal(all.browser.version, "3.2.0");
+  assert.equal(all.browser.tag, '<script src="https://cdn.touchque.com/device/v3.2.0/script.js" data-site-key="tqpk_…" data-purpose="sign_in" integrity="sha384-W4fDOU520pMZhTG5nAmoccOLITzNtbZbLoBaIi8A4IW2odD/TrpWMc5LSGYdHnV+" crossorigin="anonymous" async></script>');
+  assert.ok(all.browser.tag.includes(`/device/v${all.browser.version}/script.js`), "the tag's path follows the package version");
+  assert.match(all.browser.install, /^npm install @touchque\/device-risk@\^3\.2\.0 /);
+  // Every server package at 1.1.0 (released 2026-11-26), with the install line that gets at least 1.1.0 and its
+  // own botCheck call (from its README at the release, sdks dd34dfb).
+  const want = {
+    node: [/^npm install @touchque\/device-risk-node@\^1\.1\.0$/, /^await deviceRisk\.botCheck\(req\)/],
+    php: [/^composer require "touchque\/device-risk:\^1\.1"$/, /botCheck\(TouchqueDeviceRisk::botCheckRequestFromServer\(\$request->server->all\(\), \$request->ip\(\)\)\)/],
+    go: [/^go get github\.com\/Touchque\/touchque-device-risk-go@v1\.1\.0 /, /^dr\.BotCheck\(ctx, devicerisk\.BotCheckRequestFrom\(req, clientIP\)\)/],
+    python: [/-m pip install "touchque-device-risk>=1\.1\.0"$/, /^device_risk\.bot_check_wsgi\(request\.environ\)[\s\S]*bot_check_asgi\(request\.scope\)[\s\S]*bot_check\(ip, headers/],
+    dotnet: [/^dotnet add package Touchque\.DeviceRisk$/, /^await dr\.BotCheckAsync\(new BotCheckRequest \{ Ip, Headers, Method, Url \}\)/],
+    ruby: [/^bundle add touchque-device-risk --version "~> 1\.1" \(Gemfile: gem "touchque-device-risk", "~> 1\.1"\)$/, /^dr\.bot_check_rack\(request\.env\)[\s\S]*dr\.bot_check\(ip:, headers:/],
+    java: [/^Gradle: implementation\("com\.touchque:touchque-device-risk:1\.1\.0"\)/, /^dr\.botCheck\(BotCheckRequest\.builder\(\)/],
+  };
+  assert.deepEqual(all.server.map((s) => s.language).sort(), Object.keys(want).sort());
+  for (const s of all.server) {
+    assert.equal(s.published, true, s.language);
+    assert.equal(s.version, "1.1.0", s.language);
+    assert.match(s.install, want[s.language][0], `${s.language} install`);
+    assert.match(s.botCheck, want[s.language][1], `${s.language} botCheck`);
+  }
+  assert.doesNotMatch(JSON.stringify({ browser: all.browser, server: all.server }), /1\.0\.0|3\.0\.0|w1C1e4Wt/, "no 1.0.0 / 3.0.0 left in the web and server part");
+  // What botCheck is for and what its answer means, once for all languages.
+  const b = all.botCheck;
+  assert.match(b, /^Every server package since 1\.1\.0 \(2026-11-26\) also has botCheck \(POST \/device-risk\/bot-check/);
+  assert.match(b, /never run the page's tag \(ChatGPT-User, GPTBot/);
+  assert.match(b, /identity: verified, unverified \(a spoofed name\) or claimed/);
+  assert.match(b, /suggestion \(allow, block or challenge\)/);
+  assert.match(b, /advice in shadow: Touchque never enforces it/);
+  assert.match(b, /Authorization, Cookie, Proxy-Authorization, X-Api-Key and Set-Cookie go with empty values/);
+  assert.match(b, /a 429 with retry_after/);
+  // One language: that package alone, with its call; the description names botCheck.
+  const one = await pick({ product: "device_risk", language: "go" });
+  assert.equal(one.server.version, "1.1.0");
+  assert.match(one.server.install, /@v1\.1\.0/);
+  assert.match(one.server.botCheck, /BotCheckRequestFrom/);
+  assert.equal(one.botCheck, b);
+  assert.match(TOOLS.find((t) => t.name === "touchque_pick_sdk").description, /the server package with check and botCheck\)/);
 });

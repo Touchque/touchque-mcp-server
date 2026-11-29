@@ -1,5 +1,18 @@
 # Changelog
 
+## 4.7.3 (2026-11-29)
+
+Touchque Device Risk for Android 1.0.1 (Maven Central, 2026-11-29: seal key fixes) in touchque_pick_sdk product
+device_risk and get_touchque_docs. Device Risk for iOS stays 1.0.0.
+
+- The Android entry says published and version 1.0.1, with the install line
+  implementation("com.touchque:touchque-device-risk-android:1.0.1").
+- bundled/device-risk-android is the 1.0.1 README (sdks d90e189, copied byte for byte as scripts/sync-bundled.js
+  does). It adds the new install line, the busy-Keystore behaviour and the note to use the SDK in one process of
+  the app. The README's "Versions and releases" section still shows 1.0.0 as its example of the tag format.
+- The app flow says to configure Android in one process of the app, usually the main one, since the SDK keeps its
+  key and state for one process (the 1.0.1 README).
+
 ## 4.7.2 (2026-11-29)
 
 touchque_pick_sdk product device_risk catches up with the registries (each checked on 2026-11-29): the browser

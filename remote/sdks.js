@@ -102,9 +102,10 @@ const DEVICE_RISK = {
     tag: '<script src="https://cdn.touchque.com/device/v3.2.0/script.js" data-site-key="tqpk_…" data-purpose="sign_in" integrity="sha384-W4fDOU520pMZhTG5nAmoccOLITzNtbZbLoBaIi8A4IW2odD/TrpWMc5LSGYdHnV+" crossorigin="anonymous" async></script>',
     install: "npm install @touchque/device-risk@^3.2.0 (with a bundler: import { deviceRisk } from '@touchque/device-risk')",
   },
-  // In the company's own app: Touchque Device Risk for iOS and for Android 1.0.0, published 2026-11-29. Install lines
-  // and requirements from their READMEs at sdks ffb3fed (bundled as device-risk-ios / device-risk-android). The app
-  // gets a request ID and the server package checks it as for a page; the four app-only codes are shadow for now.
+  // In the company's own app: Touchque Device Risk for iOS 1.0.0 and for Android 1.0.1 (1.0.0 published 2026-11-29;
+  // Android 1.0.1 the same day, seal key fixes; Maven Central checked 2026-11-29). Install lines and requirements from
+  // their READMEs, iOS at sdks ffb3fed and Android at sdks d90e189 (bundled as device-risk-ios / device-risk-android).
+  // The app gets a request ID and the server package checks it as for a page; the four app-only codes are shadow for now.
   mobile: {
     ios: {
       package: "TouchqueDeviceRisk (github.com/Touchque/touchque-device-risk-ios)", published: "1.0.0", registry: "Swift Package Manager (git tag 1.0.0)",
@@ -115,8 +116,8 @@ const DEVICE_RISK = {
       docs: "device-risk-ios",
     },
     android: {
-      package: "com.touchque:touchque-device-risk-android", published: "1.0.0", registry: "Maven Central",
-      install: "implementation(\"com.touchque:touchque-device-risk-android:1.0.0\") in build.gradle.kts (mavenCentral() in settings.gradle.kts dependencyResolutionManagement.repositories)",
+      package: "com.touchque:touchque-device-risk-android", published: "1.0.1", registry: "Maven Central",
+      install: "implementation(\"com.touchque:touchque-device-risk-android:1.0.1\") in build.gradle.kts (mavenCentral() in settings.gradle.kts dependencyResolutionManagement.repositories)",
       import: "import com.touchque.devicerisk.TouchqueDeviceRisk (Purpose and TouchqueDeviceRiskException are in the same package)",
       requirements: "Android 8.0 (API 26) or later; the app compiles against API 34 or later (compileSdk = 34)",
       before: "List the app in the dashboard → Device risk → Settings → Apps: its package name and the SHA-256 of its signing certificates (the Play app signing key and the upload key, 1 to 5), or reports get 403 app_not_listed",

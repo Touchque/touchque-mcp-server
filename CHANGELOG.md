@@ -1,5 +1,16 @@
 # Changelog
 
+## 4.7.4 (2026-11-29)
+
+Touchque Device Risk for Android 1.0.2 (Maven Central, 2026-11-29: seal key fixes) in touchque_pick_sdk product
+device_risk and get_touchque_docs. Device Risk for iOS stays 1.0.0.
+
+- The Android entry says published and version 1.0.2, with the install line
+  implementation("com.touchque:touchque-device-risk-android:1.0.2").
+- bundled/device-risk-android is the README from sdks 1bcd8d3, copied byte for byte as scripts/sync-bundled.js does.
+  That is the public mirror's main README: the 1.0.2 tag's README with its "Versions and releases" paragraph fixed,
+  so it names 1.0.2 and no older version.
+
 ## 4.7.3 (2026-11-29)
 
 Touchque Device Risk for Android 1.0.1 (Maven Central, 2026-11-29: seal key fixes) in touchque_pick_sdk product

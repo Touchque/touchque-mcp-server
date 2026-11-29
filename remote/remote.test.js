@@ -672,7 +672,7 @@ test("4.7.1: device_risk gives the iOS and Android SDKs (install lines and requi
     const a = all.app[p];
     assert.equal(a.platform, p);
     assert.equal(a.published, true, p);
-    assert.equal(a.version, { ios: "1.0.0", android: "1.0.1" }[p], p);
+    assert.equal(a.version, { ios: "1.0.0", android: "1.0.2" }[p], p);
     for (const k of ["package", "registry", "install", "import", "requirements", "before"]) assert.ok(a[k], `${p} ${k}`);
     assert.match(a.before, /dashboard → Device risk → Settings → Apps/, p);
     assert.match(a.before, /403 app_not_listed/, p);
@@ -683,7 +683,7 @@ test("4.7.1: device_risk gives the iOS and Android SDKs (install lines and requi
   assert.equal(ios.registry, "Swift Package Manager (git tag 1.0.0)");
   assert.equal(android.package, "com.touchque:touchque-device-risk-android");
   assert.equal(android.registry, "Maven Central");
-  // The install lines are the READMEs' own (bundled from sdks ffb3fed for iOS, d90e189 for Android 1.0.1), word for word.
+  // The install lines are the READMEs' own (bundled from sdks ffb3fed for iOS, 1bcd8d3 for Android 1.0.2), word for word.
   const iosReadme = readmeOf("device-risk-ios");
   for (const line of [
     '.package(url: "https://github.com/Touchque/touchque-device-risk-ios.git", from: "1.0.0")',
@@ -695,7 +695,7 @@ test("4.7.1: device_risk gives the iOS and Android SDKs (install lines and requi
     assert.ok(iosReadme.includes(line), `iOS README: ${line}`);
   }
   const androidReadme = readmeOf("device-risk-android");
-  const gradle = 'implementation("com.touchque:touchque-device-risk-android:1.0.1")';
+  const gradle = 'implementation("com.touchque:touchque-device-risk-android:1.0.2")';
   assert.ok(android.install.includes(gradle));
   assert.ok(androidReadme.includes(gradle));
   assert.match(android.import, /^import com\.touchque\.devicerisk\.TouchqueDeviceRisk/);
@@ -785,26 +785,27 @@ test("4.7.2: device_risk gives @touchque/device-risk 3.2.0 with the SRI npm publ
   assert.match(TOOLS.find((t) => t.name === "touchque_pick_sdk").description, /the server package with check and botCheck\)/);
 });
 
-test("4.7.3: Device Risk for Android 1.0.1 (Maven Central, 2026-11-29); iOS stays 1.0.0; the bundled Android README is 1.0.1's", async () => {
+test("4.7.3, 4.7.4: Device Risk for Android 1.0.2 (Maven Central, 2026-11-29); iOS stays 1.0.0; the bundled Android README is 1.0.2's", async () => {
   const ws = fakeWorkspace();
   const call = async (name, args) => (await callTool(name, args, ws, {}, loadConfig({}))).content[0].text;
   const pick = async (args) => JSON.parse(await call("touchque_pick_sdk", args));
   const all = await pick({ product: "device_risk" });
   const { ios, android } = all.app;
-  assert.equal(android.version, "1.0.1");
+  assert.equal(android.version, "1.0.2");
   assert.equal(android.published, true);
   assert.equal(android.registry, "Maven Central");
-  assert.match(android.install, /^implementation\("com\.touchque:touchque-device-risk-android:1\.0\.1"\) in build\.gradle\.kts/);
-  assert.doesNotMatch(JSON.stringify(android), /1\.0\.0/, "nothing for Android names 1.0.0");
+  assert.match(android.install, /^implementation\("com\.touchque:touchque-device-risk-android:1\.0\.2"\) in build\.gradle\.kts/);
+  assert.doesNotMatch(JSON.stringify(android), /1\.0\.[01]\b/, "nothing for Android names 1.0.0 or 1.0.1");
   assert.equal(ios.version, "1.0.0");
   assert.equal(ios.registry, "Swift Package Manager (git tag 1.0.0)");
-  assert.equal((await pick({ product: "device_risk", platform: "android" })).app.version, "1.0.1");
-  // The bundled README is the 1.0.1 one (sdks d90e189, as scripts/sync-bundled.js copies it): its install line, and its
-  // one-process note, which the app flow carries for Android's configure.
+  assert.equal((await pick({ product: "device_risk", platform: "android" })).app.version, "1.0.2");
+  // The bundled README is the 1.0.2 one (sdks 1bcd8d3: the 1.0.2 tag's README with its version paragraph fixed, the
+  // public mirror's main; copied as scripts/sync-bundled.js does): its install line, no older version anywhere, and its
+  // one-process note (since 1.0.1), which the app flow carries for Android's configure.
   const readme = require("fs").readFileSync(require("path").join(__dirname, "..", "bundled", "device-risk-android", "sdk-documentation.md"), "utf8");
-  assert.ok(readme.includes('implementation("com.touchque:touchque-device-risk-android:1.0.1")'));
-  assert.ok(!readme.includes('implementation("com.touchque:touchque-device-risk-android:1.0.0")'));
+  assert.ok(readme.includes('implementation("com.touchque:touchque-device-risk-android:1.0.2")'));
+  assert.deepEqual([...new Set(readme.match(/\b1\.0\.\d+\b/g))], ["1.0.2"], "the README names 1.0.2 and no other version");
   assert.match(readme, /Use the SDK in one process of your app \(usually the main one\): it keeps its\nkey and state for one process\./);
   assert.match(all.appFlow, /in Application\.onCreate \(it throws TouchqueDeviceRiskException only on the same two mistakes\), in one process of the app, usually the main one \(the SDK keeps its key and state for one process\)\. 4\)/);
-  assert.match(await call("get_touchque_docs", { language: "device-risk-android", section: "Install" }), /touchque-device-risk-android:1\.0\.1/);
+  assert.match(await call("get_touchque_docs", { language: "device-risk-android", section: "Install" }), /touchque-device-risk-android:1\.0\.2/);
 });

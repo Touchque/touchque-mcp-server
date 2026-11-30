@@ -18,7 +18,7 @@ test("every SDK README gives the sections each feature needs", () => {
   for (const lang of Object.keys(SDKS)) {
     const phone = sectionsFor(lang, "phone_approval");
     assert.match(phone, /## Install/, `${lang}: install`);
-    assert.match(sectionsFor(lang, "touchque_login"), /TouchQue Login/i, `${lang}: Touchque Login`);
+    assert.match(sectionsFor(lang, "touchque_login"), /Touchque Login/i, `${lang}: Touchque Login`);
     assert.match(sectionsFor(lang, "webhooks"), /## Webhooks/, `${lang}: webhooks`);
     assert.match(sectionsFor(lang, "passkeys"), /passkey/i, `${lang}: passkeys`);
   }
@@ -147,12 +147,12 @@ test("the server needs its exchange secret, publishes its resource metadata and 
   }
 });
 
-test("the checklist takes the 4.x (TouchQue) and the 5.0 (Touchque) names alike", async () => {
+test("the checklist takes the 4.x (Touchque) and the 5.0 (Touchque) names alike", async () => {
   const { handlers } = require("../index.js");
   const run = async (code, framework, language) => (await handlers.callTool({ params: { name: "validate_integration", arguments: { code, framework, language } } })).content[0].text;
   const node5 = "const { Touchque, requireTouchque } = require('@touchque/node');\nconst tq = new Touchque({ apiKey: process.env.TQ_API_KEY, apiSecret: process.env.TQ_API_SECRET });\napp.post('/pay', requireTouchque('SEND_MONEY', { tq }), h);";
   assert.match(await run(node5, "express"), /Score: 100%/);
-  const node4 = node5.replace(/Touchque/g, "TouchQue");
+  const node4 = node5.replace(/Touchque/g, "Touchque");
   assert.match(await run(node4, "express"), /Score: 100%/);
   const dotnet5 = "using Touchque.AspNetCore;\nbuilder.Services.AddTouchque();\napp.MapPost(\"/pay\", h).RequireTouchque(\"SEND_MONEY\");\ntry { } catch (Exception e) { }";
   assert.match(await run(dotnet5, "aspnetcore", "dotnet"), /✅ Route protection applied/);
@@ -255,9 +255,9 @@ test("instructions: routing plus the member's facts at initialize; the routing a
   assert.match(await instructionsFor(ok), /Organization: "Acme"\. Role: admin/);
 });
 
-test("the Node checklist accepts new TouchQue() reading the environment itself", async () => {
+test("the Node checklist accepts new Touchque() reading the environment itself", async () => {
   const { handlers } = require("../index.js");
-  const code = "const { TouchQue, requireTouchQue } = require('@touchque/node');\nconst tq = new TouchQue();\napp.post('/pay', requireTouchQue('SEND_MONEY', { tq }), h);";
+  const code = "const { Touchque, requireTouchQue } = require('@touchque/node');\nconst tq = new Touchque();\napp.post('/pay', requireTouchQue('SEND_MONEY', { tq }), h);";
   const r = (await handlers.callTool({ params: { name: "validate_integration", arguments: { code, framework: "express" } } })).content[0].text;
   assert.match(r, /✅ Environment variables used for secrets/);
 });

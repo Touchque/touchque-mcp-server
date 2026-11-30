@@ -69,7 +69,7 @@ ${COMMON}`;
   if (name === "check-integration") {
     return `Check this app's Touchque integration.
 
-1. Find the Touchque code in the project (search for touchque / Touchque / TouchQue (4.x) / TQ_API_KEY and the SDK package) and the framework.
+1. Find the Touchque code in the project (search for touchque / Touchque / Touchque (4.x) / TQ_API_KEY and the SDK package) and the framework.
 2. touchque_check_integration with that code, the language and the framework (and the Touchque Login client ID and redirect URIs if the app uses it).
 3. Report: what is right, what is wrong in the code, what is missing in the workspace, each with the fix. Offer to fix the code; workspace changes only with the person's yes.
 

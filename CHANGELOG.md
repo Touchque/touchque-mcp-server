@@ -282,7 +282,7 @@ SDK 5.0 (sdks e2506e7, published the same day: npm @touchque/node 5.0.0, @touchq
 - pick_sdk: Node, PHP, Go and Python 5.0.0 with their install commands and import lines (Touchque,
   requireTouchque, use Touchque\Touchque, /v5); web and react 2.0.0; .NET, Ruby and Java not on their
   registries yet.
-- The checklist reports the 5.0 names and still accepts 4.x code (TouchQue); for Go it suggests /v5.
+- The checklist reports the 5.0 names and still accepts 4.x code (Touchque); for Go it suggests /v5.
 - Texts say Touchque everywhere (agent.js, prompts, README); kept on purpose: TouchQueGovernance and
   TouchQueSafeGuard (signed and deployed names).
 
@@ -353,7 +353,7 @@ questions before the change: 49 tool calls, 365k characters of tool output, 6.8/
 - generate_integration says what is missing first (the action type, with each SDK's define call; an
   API key; a redirect URI), keeps the quick start and framework adapters, drops errors and case codes.
 - pick_sdk gives published true/false, version, import line and requirements. touchque_help is short and
-  current. The checklist accepts new TouchQue() reading the environment.
+  current. The checklist accepts new Touchque() reading the environment.
 
 ## 4.0.0 (2026-11-10)
 
@@ -379,19 +379,19 @@ One Touchque MCP, at a URL: `https://api.touchque.com/mcp`.
 
 ## 3.0.0
 
-TouchQue as a tool for AI agents.
+Touchque as a tool for AI agents.
 
 - The .NET, Ruby and Java SDKs (4.1.0): `language` takes `"dotnet"`, `"ruby"`
   and `"java"` in `get_touchque_docs`, `get_sdk_types` and
   `validate_integration` (frameworks `aspnetcore`, `rails` / `sinatra` /
   `rack`, `spring-boot`), with their bundled README and type reference and
   their guards in the validator (`.RequireTouchQue` / `[RequireTouchQue]` /
-  `MapTouchQueRelay`, `require_touchque` / `TouchQue::Rack::Relay`,
+  `MapTouchQueRelay`, `require_touchque` / `Touchque::Rack::Relay`,
   `@RequireTouchQue` / a `RelayOptions` bean).
 - Bundled docs and types regenerated from the 4.1.0 SDKs (QR pairing, Device
   risk, typed feature errors, the Management API additions).
 
-- With an agent's own TouchQue identity (`TQ_AGENT_ID` + `TQ_AGENT_KEY`, the
+- With an agent's own Touchque identity (`TQ_AGENT_ID` + `TQ_AGENT_KEY`, the
   agent's private key; never a `tq_` API key) the server adds five tools:
   `touchque_agent_whoami`, `touchque_request_approval`,
   `touchque_get_approval` (waits up to 60 s; the single-use approval token
@@ -411,10 +411,10 @@ TouchQue as a tool for AI agents.
 
 ## 2.4.0
 
-Updated for the TouchQue 4.0.0 server SDKs, `@touchque/web` 1.5.0 and
+Updated for the Touchque 4.0.0 server SDKs, `@touchque/web` 1.5.0 and
 `@touchque/react` 1.1.0 (3.4 to 3.7 ship inside 4.0.0).
 
-- Bundled docs and types regenerated from the 4.0.0 SDKs: TouchQue Actions,
+- Bundled docs and types regenerated from the 4.0.0 SDKs: Touchque Actions,
   action types under `actionTypes`, `context`, `onChallenge` on the blocking
   `verify()`, "Why?" case codes, silent sign-ins, Never Locked Out recovery
   and the Vishing Shield.
@@ -430,7 +430,7 @@ Updated for the TouchQue 4.0.0 server SDKs, `@touchque/web` 1.5.0 and
 
 ## 2.3.0
 
-Updated for the TouchQue 3.3.0 server SDKs and `@touchque/web` 1.2.0.
+Updated for the Touchque 3.3.0 server SDKs and `@touchque/web` 1.2.0.
 
 - Bundled docs and types regenerated from the 3.3.0 SDKs: the Next.js `ip` /
   `trustedProxyHops` options and the Vercel / Cloudflare presets, Go's
@@ -446,7 +446,7 @@ Updated for the TouchQue 3.3.0 server SDKs and `@touchque/web` 1.2.0.
 
 ## 2.2.0
 
-Updated for the TouchQue 3.2.0 server SDKs (Node, Python, PHP, Go).
+Updated for the Touchque 3.2.0 server SDKs (Node, Python, PHP, Go).
 
 - Bundled docs and types regenerated from the 3.2.0 SDKs. The type bundles now
   also carry device-proof verification, `login` with `reportFraud`, the Go

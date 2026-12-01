@@ -858,4 +858,14 @@ test("action type stats review: an old backend dropping the category is said, nu
   assert.equal(asked[0], "/v1/action-types/stats");
   assert.match(out, /No requests in this range/);
   assert.match(out, /Action types → Statistics/);
+  assert.match(out, /Counted every hour/);
+  assert.doesNotMatch(out, /last change|refreshed/);
+});
+
+test("action type stats: method none reads as the dashboard words it", async () => {
+  const data = { range: { from: "a", to: "b", days: 1 }, groupBy: "method", filters: {}, totals: { requests: 3, approved: 1, rejected: 0 }, series: [], groups: [{ key: "device", requests: 1, approved: 1, rejected: 0 }, { key: "none", requests: 2, approved: 0, rejected: 0 }] };
+  const ws = { ...fakeWorkspace(), tryDash: async () => ({ data }) };
+  const out = (await callTool("touchque_action_type_stats", { groupBy: "method" }, ws, {}, loadConfig({}))).content[0].text;
+  assert.match(out, /- not recorded \(unanswered, or rejected on the phone\): 2 requests/);
+  assert.match(out, /- device: 1 requests/);
 });

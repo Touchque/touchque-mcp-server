@@ -14,7 +14,9 @@ with a challenge per finding (10 confirmed, all fixed).
 - New read-only tool touchque_action_type_stats: GET /v1/action-types/stats (on the MCP's read list) with from/to,
   groupBy (type, category, outcome, method, platform, country), compare and filters, summarised in a few lines:
   totals and the change against the period before, the groups, the busiest days, the per-day numbers for ranges up
-  to 31 days; what the approval rate and the refresh mean. Named in the instructions and the help.
+  to 31 days; what the approval rate means; "counted every hour" (no last-update time: the backend's updatedAt is the
+  latest row change); method none reads "not recorded (unanswered, or rejected on the phone)", as in the dashboard.
+  Named in the instructions and the help.
 ## 4.7.4 (2026-11-29)
 
 Touchque Device Risk for Android 1.0.2 (Maven Central, 2026-11-29: seal key fixes) in touchque_pick_sdk product

@@ -140,7 +140,7 @@ const TOOLS = [
   },
   {
     name: "touchque_action_type_stats",
-    description: "How often each action type (or category) was triggered and what came of it: requests, approved, rejected, expired, blocked, approval rate (approved of approved + rejected), response time, per day, for a date range, grouped by type, category, outcome, method, platform or country, with filters. Read-only; counts are refreshed hourly.",
+    description: "How often each action type (or category) was triggered and what came of it: requests, approved, rejected, expired, blocked, approval rate (approved of approved + rejected), response time, per day, for a date range, grouped by type, category, outcome, method, platform or country, with filters. Read-only; counted every hour.",
     inputSchema: { type: "object", properties: {
       from: { type: "string", description: "YYYY-MM-DD (UTC, inclusive); default 27 days before to" },
       to: { type: "string", description: "YYYY-MM-DD (UTC, inclusive); default today" },
@@ -149,7 +149,7 @@ const TOOLS = [
       type: { type: "string", description: `action types, ${STAT_FILTER_DESC}` },
       category: { type: "string", description: `categories (${ACTION_CATEGORIES.join(", ")}, or none), ${STAT_FILTER_DESC}` },
       outcome: { type: "string", description: `approved, rejected, expired, blocked, pending, other; ${STAT_FILTER_DESC}` },
-      method: { type: "string", description: `how it was decided (the request's confirmedVia, lower-cased): device (phone approval), webauthn, webauthn_primary (passkey), recovery_code, mandate, risk_engine, server, offline (answered with an offline code; the push counts as expired), offline_superseded, none (nothing recorded: also rejections on the phone and unanswered requests); ${STAT_FILTER_DESC}` },
+      method: { type: "string", description: `how it was decided (the request's confirmedVia, lower-cased): device (phone approval), webauthn, webauthn_primary (passkey), recovery_code, mandate, risk_engine, server, offline (answered with an offline code; the push counts as expired), offline_superseded, sandbox, none (not recorded: unanswered, or rejected on the phone); ${STAT_FILTER_DESC}` },
       platform: { type: "string", description: `ios, android, other, unknown; ${STAT_FILTER_DESC}` },
       country: { type: "string", description: `country codes (none: unknown); ${STAT_FILTER_DESC}` },
       daily: { type: "boolean", description: "include the per-day numbers (default: only for ranges up to 31 days)" },
@@ -650,7 +650,7 @@ function statsText(d, ctx, args = {}) {
     const show = groups.slice(0, 15);
     lines.push(`By ${groupBy} (${show.length} of ${groups.length >= 200 ? "200+" : groups.length}, most requests first):`);
     for (const g of show) {
-      const label = groupBy === "type" ? `${clean(g.key, 64)}${g.name ? ` "${clean(g.name, 60)}"` : ""}${g.category ? ` [${clean(g.category, 20)}]` : ""}` : clean(String(g.key || "none"), 64);
+      const label = groupBy === "type" ? `${clean(g.key, 64)}${g.name ? ` "${clean(g.name, 60)}"` : ""}${g.category ? ` [${clean(g.category, 20)}]` : ""}` : groupBy === "method" && (g.key === "none" || !g.key) ? "not recorded (unanswered, or rejected on the phone)" : clean(String(g.key || "none"), 64);
       lines.push(`- ${label}: ${nums(g)}`);
     }
     const series = Array.isArray(d.series) ? d.series : [];
@@ -659,7 +659,7 @@ function statsText(d, ctx, args = {}) {
     const daily = args.daily === undefined ? series.length <= 31 : Boolean(args.daily);
     if (daily && series.length) lines.push(`Per day (requests/approved/rejected): ${series.map((p) => `${p.day.slice(5)} ${p.requests}/${p.approved}/${p.rejected}`).join(", ")}.`);
   }
-  lines.push(`Today's and yesterday's counts are refreshed hourly, older days once${d.updatedAt ? ` (last change ${String(d.updatedAt).slice(0, 16).replace("T", " ")} UTC)` : ""}; the approval rate is approved of approved + rejected; response times only for requests answered since 2026-12-01. The chart: dashboard → 2FA API → Action types → Statistics.`);
+  lines.push(`Counted every hour; the approval rate is approved of approved + rejected; response times only for requests answered since 2026-12-01. The chart: dashboard → 2FA API → Action types → Statistics.`);
   return lines.join("\n");
 }
 

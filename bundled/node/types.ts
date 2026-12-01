@@ -235,7 +235,43 @@ export interface GetUserResponse {
 
 // ─── Offline Sign ────────────────────────────────────────────────
 
-export interface OfflineChallengeOptions {
+/**
+ * What the end user's page and your system know about a sign-in, for the risk engine and your
+ * workspace's rules: the same inputs `login.request` takes, also accepted by the offline QR and
+ * code, passkey sign-in and recovery. Every field is optional; leaving one out changes nothing.
+ */
+export interface RiskEvidenceOptions {
+  /**
+   * The page's Device risk identification, as it came: the `touchque_request_id` form field the
+   * tag fills, the `X-Touchque-Device` header, or `deviceRisk.identify()`'s requestId. Sent
+   * whenever it is a string, cut to 64 characters. `''` says the page should have carried one and
+   * did not (`device_identification_missing`, measured only); leave it out where the page has no tag.
+   */
+  deviceRiskRequestId?: string;
+  /** The page's device report (`deviceRisk.collect()`), passed through untouched. */
+  deviceRisk?: string;
+  /** The end user's page check from `@touchque/web` (`startClientSignals().encode()`), passed through untouched. */
+  clientSignals?: string;
+  /** When the user's sign-in security last changed in YOUR system (see `LoginRequestOptions.securityChanges`). */
+  securityChanges?: SecurityChanges;
+  /** For your Touchque Actions only (`event.context`): any JSON object up to 4 KB. Never shown on the phone. */
+  context?: Record<string, unknown>;
+}
+
+/**
+ * How risky Touchque's risk engine found a request, in one word instead of a score:
+ * - `low`: allowed without number matching;
+ * - `medium`: number matching for a signal that is not a blind spot;
+ * - `high`: a hard signal;
+ * - `critical`: the engine refused it (BLOCK);
+ * - `unknown`: the only friction is a blind spot (no usable address, counters unavailable);
+ * - `unavailable`: the risk engine gave no verdict.
+ * New values may be added in minor versions. `riskScore`, where an answer still has it, is a
+ * capped sum of flag weights, not a probability: compare `riskLevel` instead.
+ */
+export type RiskLevel = 'low' | 'medium' | 'high' | 'critical' | 'unknown' | 'unavailable';
+
+export interface OfflineChallengeOptions extends RiskEvidenceOptions {
   /** User identifier in YOUR system */
   externalUsername: string;
   /** The action being approved (an Action Type slug/id from your Dashboard) */
@@ -269,6 +305,13 @@ export interface OfflineChallengeOptions {
   qrFormat?: OfflineQrFormat;
   /** Also return `qrTerminal`: the QR drawn with Unicode half blocks, ready to print in a terminal. */
   includeQrTerminal?: boolean;
+  /**
+   * Your page can run a passkey ceremony for this sign-in. When the risk check asks for a
+   * phishing-resistant approval and the user has a passkey, Touchque then refuses the QR with 403
+   * `passkey_required` (`reason` `'risk'`) so the page runs the passkey instead; without it the
+   * QR keeps a number to match. Default false, sent only when true.
+   */
+  passkeyCapable?: boolean;
 }
 
 /** The offline QR's format: `'standard'` (`TQ2.`) or `'compact'` (`TQ3:`, for terminals and small screens). */
@@ -297,6 +340,12 @@ export interface OfflineChallengeResponse {
    * QR needs no number matching.
    */
   challengeCode?: string;
+  /** "Why?" case code of this decision (`K7P-2QX`), as on `login.request`. */
+  caseCode?: string;
+  /** Why number matching is needed (a fixed list, never a score); absent when it is not. */
+  reasons?: RiskReason[];
+  /** How risky the risk engine found it (see {@link RiskLevel}). */
+  riskLevel?: RiskLevel;
 }
 
 export interface OfflineVerifyOptions {
@@ -305,14 +354,23 @@ export interface OfflineVerifyOptions {
   code: string;
 }
 
-export interface OfflineTotpVerifyOptions {
+export interface OfflineTotpVerifyOptions extends RiskEvidenceOptions {
   externalUsername: string;
   code: string;
   /** The action the code is for; critical actions are refused. */
   type?: string;
   clientIp?: string;
+  /** The end user's browser (User-Agent), for the risk engine. */
+  userAgent?: string;
   /** The push request this sign-in belongs to: a code is refused once the phone rejected it. */
   requestId?: string;
+  /**
+   * Your page can run a passkey ceremony for this sign-in. When the risk check asks for a
+   * phishing-resistant approval and the user has a passkey, Touchque then refuses the code with 403
+   * `passkey_required` (`reason` `'risk'`) so the page runs the passkey instead; without it the
+   * code is checked as usual. Default false, sent only when true.
+   */
+  passkeyCapable?: boolean;
 }
 
 /**
@@ -370,13 +428,27 @@ export interface OfflineTotpVerifiersResult {
 
 export interface OfflineVerifyResult {
   approved: boolean;
-  /** When not approved: invalid_code | locked | expired | used | unknown_challenge | request_rejected | too_many_failures | frozen | … */
+  /**
+   * When not approved: invalid_code | locked | expired | used | unknown_challenge | request_rejected |
+   * too_many_failures | frozen | step_up_required | passkey_required | phone_not_attested | blocked | …
+   */
   reason?: string;
+  /**
+   * What lies behind `reason`, when the API names it: `'action'` (one of your Touchque Actions) or
+   * `'risk'` (the risk check) for `passkey_required`, `'action'` for `blocked`.
+   */
+  detail?: string;
   /** Wrong codes left before the challenge locks (only with reason `invalid_code`). */
   attemptsLeft?: number;
   challengeId?: string;
   externalUsername?: string;
   type?: string;
+  /** "Why?" case code of this decision (`K7P-2QX`), to show the user. */
+  caseCode?: string;
+  /** Why the risk check asked for more (a fixed list, never a score); absent when it did not. */
+  reasons?: RiskReason[];
+  /** How risky the risk engine found it (see {@link RiskLevel}). */
+  riskLevel?: RiskLevel;
 }
 
 /** The device an offline sign-in pack is for (a laptop, a kiosk, a field tablet). */
@@ -568,11 +640,29 @@ export interface LoginRequestOptions {
    */
   deviceRisk?: string;
   /**
-   * The Touchque Device Risk identification (from the Device Risk SDK's tag
-   * or identify call); optional. Preferred over \`deviceRisk\`. Usable for
-   * this account only.
+   * The Touchque Device Risk identification (from the Device Risk SDK's tag:
+   * its \`touchque_request_id\` form field or \`X-Touchque-Device\` header, or its
+   * identify call); optional. Preferred over \`deviceRisk\`. Usable for this
+   * account only. Sent whenever it is a string, cut to 64 characters: \`''\`
+   * says the page should have carried one and did not
+   * (\`device_identification_missing\`, measured only). Leave it out on pages
+   * without the tag.
    */
   deviceRiskRequestId?: string;
+  /**
+   * The sign-in this request belongs to: the `correlationId` of the
+   * `risk.check` (or the passkey sign-in step-up) that came before it for the
+   * same user, within 10 minutes. Touchque's risk engine then reads them as
+   * one sign-in. Any other value is ignored.
+   */
+  parentCorrelationId?: string;
+  /**
+   * Your page can run a passkey ceremony for this request (`@touchque/web`
+   * `passkeys.approveLogin`). When Touchque's risk check asks for a
+   * phishing-resistant approval and the user has a passkey, the request then
+   * waits for the passkey (`requiresPasskey`) instead of a push. Default false.
+   */
+  passkeyCapable?: boolean;
   /**
    * For your Touchque Actions only (`event.context`): roles, plan, amount…
    * Any JSON object up to 4 KB. Never shown on the phone.
@@ -640,6 +730,8 @@ export interface LoginRequestResponse {
   caseCode?: string;
   /** Why number matching or a passkey is needed (a fixed list, never a score); absent for a plain push. */
   reasons?: RiskReason[];
+  /** How risky the risk engine found it (see {@link RiskLevel}); absent from older servers. */
+  riskLevel?: RiskLevel;
   message: string;
   expiresAt: string;
   /**
@@ -732,6 +824,8 @@ export interface LoginStatusResponse {
   revoked?: boolean;
   /** `COACHED`: someone on the phone told the user to approve. `UNDO`: the user undid it. */
   revokeReason?: 'UNDO' | 'COACHED' | null;
+  /** How risky the risk engine found the request (see {@link RiskLevel}); absent from older servers. */
+  riskLevel?: RiskLevel;
   /**
    * A request made with `reply`, once the person typed it back: the ciphertext only. Open it
    * with `openCodeReply(privateKey, requestId, reply.ct)`. A CONFIRMED request without it was
@@ -800,7 +894,11 @@ export interface RiskCheckOptions {
   clientSignals?: string;
   /** The Touchque Device Risk report (from the Device Risk SDK's tag or collect call), passed through untouched; optional. A device signal is never silent. */
   deviceRisk?: string;
-  /** The Touchque Device Risk identification (from the Device Risk SDK's tag or identify call); optional. Preferred over `deviceRisk`. */
+  /**
+   * The Touchque Device Risk identification (from the Device Risk SDK's tag: its `touchque_request_id`
+   * field or `X-Touchque-Device` header, or its identify call); optional. Preferred over `deviceRisk`.
+   * Sent whenever it is a string, cut to 64 characters; `''` says the page should have carried one and did not.
+   */
   deviceRiskRequestId?: string;
   /**
    * Your own limit on how long ago the last phone approval in this browser
@@ -854,6 +952,13 @@ export interface RiskCheckResult {
    * `prompt` is always true and the reasons say what would have happened.
    */
   silentMode: 'enforce' | 'shadow';
+  /**
+   * This check's id. When it asks (`prompt: true`), pass it as
+   * `parentCorrelationId` on the `login.request` that follows for the same
+   * user (within 10 minutes): Touchque then reads both as one sign-in.
+   * Absent from older servers.
+   */
+  correlationId?: string;
 }
 
 export interface RiskBrowsersOptions {
@@ -915,7 +1020,7 @@ export interface SetRecoveryVouchersOptions {
   vouchers: string[];
 }
 
-export interface StartRecoveryOptions {
+export interface StartRecoveryOptions extends RiskEvidenceOptions {
   externalUsername: string;
   /** The user's IP address (the risk engine and the vouchers see it). */
   clientIp?: string;
@@ -980,6 +1085,10 @@ export interface RecoveryStarted extends RecoveryCase {
   bindCode: string;
   /** Show it as a QR: the Touchque app on the new phone scans it. */
   bindUri: string;
+  /** "Why?" case code of the decision to start it (`K7P-2QX`); absent from older servers. */
+  caseCode?: string;
+  /** How risky the risk engine found the start (see {@link RiskLevel}); `reasons` says why the bar was raised. */
+  riskLevel?: RiskLevel;
 }
 
 export interface VetoRecoveryOptions {
@@ -1051,6 +1160,13 @@ export interface WebhookPayload {
   reason?: string;
   /** On SUCCESS: approved during a call (Vishing Shield); an `APPROVAL_RECONFIRMED` or `APPROVAL_REVOKED` event follows. */
   provisional?: boolean;
+  /**
+   * A login result: the request's score, a capped sum of the risk flags' weights (not a
+   * probability, and not comparable across flags). Read `riskLevel` instead.
+   */
+  riskScore?: number;
+  /** A login result: how risky the risk engine found the request (see {@link RiskLevel}); absent from older servers. */
+  riskLevel?: RiskLevel;
   [key: string]: unknown;
 }
 
@@ -1195,11 +1311,20 @@ export interface TouchqueErrorData {
   error?: string;
   message?: string;
   code?: string;
-  /** Offline sign: why a code was not approved (`invalid_code`, `locked`, `expired`, `used`, …). */
+  /**
+   * Why: an offline code that was not approved (`invalid_code`, `locked`, `expired`, `used`, …), or
+   * what lies behind `code`: `'action'` (one of your Touchque Actions) or `'risk'` for
+   * `passkey_required`, `'action'`, `'risk'`, `'geo_policy'`, `'access_policy'`… for `blocked`.
+   */
   reason?: string;
+  /**
+   * `POST /offline/totp/verify`: what refused the code (`'action'`, `'risk'` with `passkey_required`;
+   * `'action'`, `'geo_policy'`, `'access_policy'`, `'automated_client'` with `blocked`).
+   */
+  blockedBy?: string;
   /** Offline sign: wrong codes left before the challenge locks. */
   attemptsLeft?: number;
-  /** Seconds to wait before retrying (429 / 423). */
+  /** Seconds to wait before retrying (429 / 423, 503 `risk_unavailable`). */
   retryAfter?: number;
   /** "Why?" case code of a refusal (`K7P-2QX`), to show the user. */
   caseCode?: string;
@@ -1535,6 +1660,16 @@ export interface StartOptions {
   browserProof?: string;
   /** For your Touchque Actions only (`event.context`): roles, plan, amount… Never shown on the phone. */
   context?: Record<string, unknown>;
+  /**
+   * The page's Device risk identification, as it came (`touchque_request_id` or `X-Touchque-Device`):
+   * sent as `deviceRiskRequestId` whenever it is a string (`''` says the page should have carried
+   * one and did not), cut to 64 characters.
+   */
+  deviceRiskRequestId?: string;
+  /** The silent check (or passkey step-up) this push follows: its `correlationId`. */
+  parentCorrelationId?: string;
+  /** Your page can run the passkey step (`state: 'passkey_required'`) for this request. */
+  passkeyCapable?: boolean;
 }
 
 export interface Approval {
@@ -1578,7 +1713,11 @@ export function normalizeDetails(details?: LoginRequestDetails): Array<{ label: 
 const codeOf = (err: unknown): string | undefined =>
   err instanceof TouchqueAPIError ? (err.code || (err.data as { error?: string })?.error) : undefined;
 
-/** Starts an approval for `action` — never waits. */
+/**
+ * Starts an approval for `action` — never waits. Throws TouchqueRiskUnavailableError (retryable,
+ * `retryAfter`, `caseCode`) when the risk check gave no verdict and the workspace refuses then;
+ * the guards answer it as 503 `unavailable` with `retryAfter`.
+ */
 export async function start(r: Resources, action: string, opts: StartOptions): Promise<Step> {
   if (!opts?.user) throw new TouchqueConfigError('start() needs the user id (options.user)');
   const details = normalizeDetails(opts.details);
@@ -1592,6 +1731,9 @@ export async function start(r: Resources, action: string, opts: StartOptions): P
       details: details.length ? details : undefined,
       browserProof: opts.browserProof,
       context: opts.context,
+      deviceRiskRequestId: opts.deviceRiskRequestId,
+      parentCorrelationId: opts.parentCorrelationId,
+      passkeyCapable: opts.passkeyCapable,
     });
     const canary = res.canary && typeof res.canary.url === 'string' ? { canary: { url: res.canary.url } } : {};
     const why = whyOf(res);
@@ -1928,18 +2070,9 @@ import {
   WaitForApprovalResult,
   VerifyOptions,
   VerifyChallenge,
-  SecurityChanges,
 } from '../types';
 import { TouchqueTimeoutError, TouchqueRejectedError, TouchquePasskeyRequiredError } from '../errors';
-
-/** Dates go out as ISO 8601; strings and epoch milliseconds as given. */
-function securityChangesBody(changes: SecurityChanges): Record<string, string | number> {
-  const out: Record<string, string | number> = {};
-  for (const [kind, at] of Object.entries(changes)) {
-    if (at !== undefined && at !== null) out[kind] = at instanceof Date ? at.toISOString() : at;
-  }
-  return out;
-}
+import { deviceRiskRequestIdOf, securityChangesBody } from './riskEvidence';
 
 export class Login {
   constructor(private readonly http: HttpClient) {}
@@ -1998,8 +2131,19 @@ export class Login {
    *   type: 'LOGIN',
    *   browserProof: req.get('x-touchque-browser'),
    * });
+   *
+   * @example
+   * // The page's Device risk identification, and the silent check it follows
+   * const risk = await tq.risk.check({ externalUsername: user, deviceRiskRequestId: req.body.touchque_request_id });
+   * const response = await tq.login.request({
+   *   externalUsername: user,
+   *   type: 'LOGIN',
+   *   deviceRiskRequestId: req.body.touchque_request_id,
+   *   parentCorrelationId: risk.correlationId,
+   * });
    */
   async request(options: LoginRequestOptions): Promise<LoginRequestResponse> {
+    const deviceRiskRequestId = deviceRiskRequestIdOf(options.deviceRiskRequestId);
     return this.http.post<LoginRequestResponse>('/login/request', {
       externalUsername: options.externalUsername,
       type: options.type,
@@ -2016,7 +2160,9 @@ export class Login {
       ...(options.browserProof && { browserProof: options.browserProof }),
       ...(options.clientSignals && { clientSignals: options.clientSignals }),
       ...(options.deviceRisk && { deviceRisk: options.deviceRisk }),
-      ...(options.deviceRiskRequestId && { deviceRiskRequestId: options.deviceRiskRequestId }),
+      ...(deviceRiskRequestId !== undefined && { deviceRiskRequestId }),
+      ...(options.parentCorrelationId && { parentCorrelationId: options.parentCorrelationId }),
+      ...(options.passkeyCapable === true && { passkeyCapable: true }),
       ...(options.context && { context: options.context }),
       ...(options.securityChanges && { securityChanges: securityChangesBody(options.securityChanges) }),
       ...(options.destination && { destination: options.destination }),
@@ -2293,6 +2439,7 @@ import { Touchque } from './index';
 import { TouchqueRejectedError, TouchqueTimeoutError, TouchquePasskeyRequiredError, TouchqueAPIError } from './errors';
 import {
   runGuard, guardInputFromHeaders, isStatusPoll, silentInputFromHeaders, guardResponse, SilentSignInOptions, GuardBody,
+  deviceRiskInput, deviceRiskField, DeviceRiskSource, GUARD_HEADERS,
 } from './guard';
 import type { LoginRequestDetails } from './types';
 
@@ -2355,6 +2502,21 @@ export interface TouchqueRouterOptions {
    */
   silentSignIn?: boolean | SilentSignInOptions;
 
+  /**
+   * The page's Device risk identification, forwarded by POST /login (the push and the silent
+   * check) and POST /passkey/authenticate/verify. Default: `req.body.touchque_request_id` (the
+   * tag fills it in forms), then the `X-Touchque-Device` header (`@touchque/web` sends it).
+   * `false` forwards nothing; a function is your own source. The offline routes need none:
+   * Touchque links the push's.
+   */
+  deviceRisk?: DeviceRiskSource<Request>;
+
+  /**
+   * Your sign-in pages always carry the Device risk tag: a request without the identification is
+   * sent as `''` (`device_identification_missing`, measured only). Default false.
+   */
+  deviceRiskRequired?: boolean;
+
   /** @deprecated no effect — POST /login no longer holds the request open; the page polls with the token. */
   loginTimeout?: number;
 
@@ -2393,7 +2555,21 @@ export const GUARD_HEADERS = {
   code: 'x-touchque-code',
   codeType: 'x-touchque-code-type',
   browser: 'x-touchque-browser',
+  device: 'x-touchque-device',
 } as const;
+
+/** The form or JSON field the Device risk tag fills with the page's identification. */
+export const DEVICE_RISK_FIELD = 'touchque_request_id';
+
+type MaybePromise<T> = T | Promise<T>;
+
+/**
+ * Where an adapter gets the page's Device risk identification (`deviceRisk` option): by default
+ * the `touchque_request_id` field of the parsed body (adapters that have one), then the
+ * `X-Touchque-Device` header. `false` forwards nothing; a function is your own source
+ * (null or undefined: the page carried none).
+ */
+export type DeviceRiskSource<Req> = false | ((req: Req) => MaybePromise<string | null | undefined>);
 
 const TOKEN_TTL_MS = 10 * 60 * 1000;
 /** A first-time QR this close to its expiry is replaced, not kept on screen. */
@@ -2445,6 +2621,20 @@ export interface GuardInput {
   /** For your Touchque Actions only (`event.context`). Never shown on the phone. */
   context?: Record<string, unknown>;
   /**
+   * The page's Device risk identification, as it came: the tag's `touchque_request_id` field or the
+   * `X-Touchque-Device` header. A new attempt sends it as `deviceRiskRequestId` (on the push and on
+   * the silent check); polls start nothing and send nothing. `''` says the page should have
+   * carried one and did not (measured only); undefined: the page has no tag.
+   */
+  deviceRisk?: string;
+  /**
+   * Your page can run the passkey step (`state: 'passkey_required'`, e.g. `@touchque/web` with
+   * `touchqueRouter` or `touchqueRelay` mounted): sent as `passkeyCapable`, so when Touchque's
+   * risk check asks for a phishing-resistant approval and the user has a passkey, the step is the
+   * passkey instead of a push. Default false.
+   */
+  passkeyCapable?: boolean;
+  /**
    * For relays with a rate limit. Called at most once, only when a poll on a
    * first-time QR token is about to start something instead of keeping the QR
    * (the phone is linked, or the QR expired or is gone), so the relay can charge
@@ -2486,7 +2676,7 @@ const STATUS: Record<StepState, number> = {
 export interface GuardResponse {
   status: number;
   /**
-   * `Cache-Control: no-store`; `Retry-After` on 423 and 429; on status 400 or
+   * `Cache-Control: no-store`; `Retry-After` on 423, 429 and a 503 that has `retryAfter`; on status 400 or
    * more `X-Touchque-State`, and `X-Touchque-Reason` when the step has a reason.
    */
   headers: Record<string, string>;
@@ -2555,7 +2745,11 @@ export function silentInputFromHeaders(option: boolean | SilentSignInOptions | u
  */
 export function isStatusPoll(tq: Touchque | null | undefined, input: GuardInput): boolean;  // implementation omitted
 
-/** Reads the guard headers from any headers object (Node IncomingHttpHeaders or Fetch Headers). */
+/**
+ * Reads the guard headers from any headers object (Node IncomingHttpHeaders or Fetch Headers).
+ * `deviceRisk` is the `X-Touchque-Device` header as it came (`''` included), else undefined;
+ * adapters then apply their `deviceRisk` options with deviceRiskInput().
+ */
 export function guardInputFromHeaders(get: (name: string) => string | undefined | null);  // implementation omitted
 
 // ─────────────────────────────────────────────────────────────
@@ -2600,6 +2794,24 @@ export interface TouchqueMiddlewareOptions {
    * last phone approval in that browser may be.
    */
   silentSignIn?: boolean | SilentSignInOptions;
+  /**
+   * The page's Device risk identification. Default: the `touchque_request_id` field of
+   * `req.body` (the tag fills it in forms; parse the body before this middleware), then the
+   * `X-Touchque-Device` header (`@touchque/web` sends it), forwarded as it came on a new attempt
+   * (the push and the silent check). `false` forwards nothing; a function is your own source.
+   */
+  deviceRisk?: DeviceRiskSource<Request>;
+  /**
+   * This route's pages always carry the Device risk tag: a request without the identification
+   * is sent as `''` (`device_identification_missing`, measured only). Default false.
+   */
+  deviceRiskRequired?: boolean;
+  /**
+   * Your page runs the passkey step (`@touchque/web` with `touchqueRouter` mounted, so
+   * `passkeys.approveLogin` works): when Touchque's risk check asks for a phishing-resistant
+   * approval and the user has a passkey, the step is the passkey instead of a push. Default false.
+   */
+  passkeyCapable?: boolean;
   /**
    * Your app's own error shape for every answer of status 400 or more (401,
    * 403, 408, 423, 429, 500, 503); never for a 202 step or an approval. Gets
@@ -3914,4 +4126,120 @@ export class Identity {
    * not "already removed": `not_enabled` means Touchque Login is not set up for this workspace.
    */
   removeUserStore() { return this.http.delete<void>('/identity/user-store'); }
+}
+
+// ─────────────────────────────────────────────────────────────
+// From src/resources/ActionTypes.ts — tq.actionTypes: action types: define/list, the category (6.1)
+// ─────────────────────────────────────────────────────────────
+
+// src/resources/ActionTypes.ts
+// Action types ("LOGIN", "SEND_MONEY", …) — what a user is asked to approve.
+// Define them from code at start-up instead of clicking them into the Dashboard.
+// (Before 4.0 this was `tq.actions`; `tq.actions` is Touchque Actions now.)
+
+import { HttpClient } from '../core/HttpClient';
+
+/** The Second Thought questions an action type can ask (at most two). */
+export const SECOND_THOUGHT_QUESTIONS = [
+  'someone_guiding',
+  'safe_account',
+  'remote_access',
+  'asked_for_code',
+  'support_call',
+  'met_online',
+  'promised_return',
+  'know_recipient',
+  'sim_in_hand',
+] as const;
+
+export type SecondThoughtQuestion = (typeof SECOND_THOUGHT_QUESTIONS)[number];
+
+/**
+ * The categories an action type can have. A fixed list, so the action type
+ * statistics (dashboard → Action types → Statistics) group the same way for
+ * every workspace. A request still names only its action type: the category
+ * comes from the action type. The API matches them case-insensitively and
+ * stores them lower-case.
+ */
+export const ACTION_TYPE_CATEGORIES = [
+  'sign_in',
+  'payment',
+  'transfer',
+  'account',
+  'security',
+  'data_access',
+  'admin',
+  'other',
+] as const;
+
+export type ActionTypeCategory = (typeof ACTION_TYPE_CATEGORIES)[number];
+
+/**
+ * Second Thought: short yes/no questions the phone asks before Approve, for
+ * actions people get talked into ("Is someone on a call telling you to do
+ * this right now?"). A risky answer never refuses: the approval comes back
+ * `provisional: true`, the user's critical actions wait, and the phone asks
+ * "Was this you?" later. Hold the action until it is reconfirmed.
+ */
+export interface SecondThought {
+  questions: SecondThoughtQuestion[];
+  /** Language on the phone (default `'tr'`). */
+  locale?: 'tr' | 'en';
+}
+
+export interface ActionType {
+  id: string;
+  type: string;
+  name: string;
+  description: string;
+  /** Critical actions always use number matching and never accept recovery / offline time-based codes. */
+  critical: boolean;
+  active: boolean;
+  secondThought?: SecondThought | null;
+  /** One of `ACTION_TYPE_CATEGORIES`, or `null` when none is set. Absent from older servers. */
+  category?: ActionTypeCategory | null;
+}
+
+export interface DefineActionOptions {
+  /** Shown on the phone and in the Dashboard (default: the slug). */
+  name?: string;
+  description?: string;
+  /** Leave undefined to keep what the Dashboard has. */
+  critical?: boolean;
+  /** Questions the phone asks before Approve; `null` turns them off, undefined keeps what the Dashboard has. */
+  secondThought?: SecondThought | null;
+  /**
+   * Groups the action type's statistics: one of `ACTION_TYPE_CATEGORIES`.
+   * `null` clears it, undefined keeps what the Dashboard has. Any other value
+   * is refused by the API: `TouchqueAPIError` 400 `invalid_request` with
+   * `data.field === 'category'`.
+   */
+  category?: ActionTypeCategory | null;
+}
+
+export class ActionTypes {
+  constructor(private readonly http: HttpClient) {}
+
+  /**
+   * Creates the action type, or updates its name, description, critical flag,
+   * Second Thought questions and category.
+   * Safe to call on every start-up: it never re-enables a type an admin disabled.
+   *
+   * @example
+   * await tq.actionTypes.define('SEND_MONEY', { name: 'Send money', critical: true, category: 'transfer' });
+   */
+  async define(type: string, options: DefineActionOptions = {}): Promise<ActionType> {
+    return this.http.post<ActionType>('/action-types', {
+      type,
+      name: options.name || type,
+      ...(options.description !== undefined && { description: options.description }),
+      ...(options.critical !== undefined && { critical: options.critical }),
+      ...(options.secondThought !== undefined && { secondThought: options.secondThought }),
+      ...(options.category !== undefined && { category: options.category }),
+    });
+  }
+
+  async list(): Promise<ActionType[]> {
+    return this.http.get<ActionType[]>('/action-types');
+  }
 }

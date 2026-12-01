@@ -202,6 +202,9 @@ public sealed class TouchqueClient
     /// Starts an approval and returns at once: show the step in your UI. <c>waiting</c>
     /// with <c>Number</c>: show the number, the user picks it on the phone. <c>enroll</c>:
     /// show <c>Enroll.QrCodeDataUrl</c> so the user links the Touchque app first.
+    /// Throws <see cref="TouchqueRiskUnavailableException"/> (<c>Retryable</c>, <c>RetryAfter</c>,
+    /// <c>CaseCode</c>) when the risk check gave no verdict and the workspace refuses then; the
+    /// guards answer it as 503 <c>unavailable</c> with <c>retryAfter</c>.
     /// </summary>
     public Task<Step> StartAsync(string action, StartOptions options, CancellationToken ct = default) =>
         Steps.StartAsync(this, action, options, ct);
@@ -333,6 +336,16 @@ public sealed record StartOptions
     /// phone then gets <c>enroll</c> with reason <c>enrollment_off</c>.
     /// </summary>
     public bool Enroll { get; init; } = true;
+    /// <summary>
+    /// The page's Device risk identification, as it came (<c>touchque_request_id</c> or
+    /// <c>X-Touchque-Device</c>): sent whenever it is not null, <c>""</c> included (the page should
+    /// have carried one and did not), cut to 64 characters.
+    /// </summary>
+    public string? DeviceRiskRequestId { get; init; }
+    /// <summary>The silent check (or passkey step-up) this push follows: its <c>CorrelationId</c>.</summary>
+    public string? ParentCorrelationId { get; init; }
+    /// <summary>Your page can run the passkey step (<c>passkey_required</c>) for this request; sent only when true.</summary>
+    public bool PasskeyCapable { get; init; }
 }
 
 /// <summary>What an approved request must be for (checked by <see cref="TouchqueClient.CompleteAsync"/>).</summary>
@@ -372,6 +385,9 @@ internal static class Steps
                 Details = details,
                 BrowserProof = o.BrowserProof,
                 Context = o.Context,
+                DeviceRiskRequestId = o.DeviceRiskRequestId,
+                ParentCorrelationId = o.ParentCorrelationId,
+                PasskeyCapable = o.PasskeyCapable,
             }, ct).ConfigureAwait(false);
             var reasons = res.Reasons is { Count: > 0 } ? res.Reasons.Select(r => new RiskReason { Code = r.Code, Text = r.Text }).ToList() : null;
             var canary = string.IsNullOrEmpty(res.Canary?.Url) ? null : new Canary { Url = res.Canary!.Url };
@@ -598,6 +614,22 @@ public sealed record GuardInput
     public SilentSignInOptions? SilentSignIn { get; init; }
     /// <summary>For your Touchque Actions only (<c>event.context</c>).</summary>
     public IReadOnlyDictionary<string, object?>? Context { get; init; }
+    /// <summary>
+    /// The page's Device risk identification, as it came: the tag's <c>touchque_request_id</c>
+    /// field or the <c>X-Touchque-Device</c> header (see <see cref="Guard.DeviceRiskInput"/>). A
+    /// new attempt sends it as <c>deviceRiskRequestId</c> on the push and on the silent check
+    /// (whenever it is not null, <c>""</c> included: the page should have carried one and did not,
+    /// measured only); polls start nothing and send nothing. The push after a silent check that
+    /// asked names the check's <c>CorrelationId</c> as its <c>parentCorrelationId</c>.
+    /// </summary>
+    public string? DeviceRisk { get; init; }
+    /// <summary>
+    /// Your page can run the passkey step (<c>passkey_required</c>, e.g. <c>@touchque/web</c> with
+    /// the relay mounted). Sent as <c>passkeyCapable</c>: when Touchque's risk check asks for a
+    /// phishing-resistant approval and the user has a passkey, the step is the passkey instead of
+    /// a push.
+    /// </summary>
+    public bool PasskeyCapable { get; init; }
 
     /// <summary>
     /// Called at most once, only for the token of a first-time QR (<c>enroll</c> with its expiry),
@@ -621,7 +653,7 @@ public sealed record GuardResult
     public JsonObject? Body { get; init; }
     public Step? Step { get; init; }
 
-    /// <summary>Seconds for a Retry-After header (frozen, rate limited).</summary>
+    /// <summary>Seconds for a Retry-After header (frozen, rate limited, risk check unavailable).</summary>
     public int? RetryAfter => Step?.RetryAfter is > 0 ? Step.RetryAfter : null;
 
     /// <summary>
@@ -681,7 +713,7 @@ public sealed record GuardRefusal
 
 /// <summary>
 /// A guard result that is not an approval, as every adapter sends it: the status, the headers
-/// (<c>Cache-Control: no-store</c>, <c>Retry-After</c> on 423 and 429, <c>X-Touchque-State</c> and
+/// (<c>Cache-Control: no-store</c>, <c>Retry-After</c> on 423, 429 and a 503 <c>risk_unavailable</c>, <c>X-Touchque-State</c> and
 /// <c>X-Touchque-Reason</c> on a refusal) and the JSON body (null: JSON <c>null</c>).
 /// </summary>
 internal sealed record GuardAnswer(int Status, IReadOnlyList<KeyValuePair<string, string>> Headers, JsonNode? Body);
@@ -695,7 +727,9 @@ internal sealed record GuardAnswer(int Status, IReadOnlyList<KeyValuePair<string
 /// a waiting poll repeats the request's <c>expiresAt</c>;</item>
 /// <item>while the first-time linking QR is up → 202 <c>{"touchque": {"state": "enroll", "expiresAt": ...}}</c> without
 /// <c>enroll</c>: keep showing that QR; a new one comes with <c>enroll.qrCodeDataUrl</c> about 15 s before it expires;</item>
-/// <item>refused → 403 / 408 / 423 / 429 <c>{"touchque": {"state": ...}}</c>.</item>
+/// <item>refused → 403 / 408 / 423 / 429 <c>{"touchque": {"state": ...}}</c>;</item>
+/// <item>unavailable → 503 <c>{"touchque": {"state": "blocked", "reason": "unavailable"}}</c>, with <c>retryAfter</c> and
+/// <c>caseCode</c> when the risk check gave no verdict and the workspace refuses then (<c>risk_unavailable</c>).</item>
 /// </list>
 /// </summary>
 public static class Guard
@@ -705,6 +739,13 @@ public static class Guard
     public const string CodeHeader = "X-Touchque-Code";
     public const string CodeTypeHeader = "X-Touchque-Code-Type";
     public const string BrowserHeader = "X-Touchque-Browser";
+    /// <summary>
+    /// The page's Device risk identification (<c>@touchque/web</c> sends it). Adapters that have
+    /// the parsed body read its <see cref="DeviceRiskField"/> first.
+    /// </summary>
+    public const string DeviceHeader = "X-Touchque-Device";
+    /// <summary>The form or JSON field the Device risk tag fills with the page's identification.</summary>
+    public const string DeviceRiskField = "touchque_request_id";
     /// <summary>On every refused answer (status 400 or more): the step's state.</summary>
     public const string StateHeader = "X-Touchque-State";
     /// <summary>On a refused answer whose step has a reason: that reason.</summary>
@@ -1061,15 +1102,19 @@ public static class Guard
 
             // Anything else (no or foreign token, enrollment finished, new attempt): start.
             var proof = !string.IsNullOrEmpty(input.BrowserProof) && input.BrowserProof.Length <= MaxBrowserProof ? input.BrowserProof : null;
+            // The silent check's CorrelationId: the push that follows is the same sign-in.
+            string? parentCorrelationId = null;
             if (proof is not null && input.SilentSignIn is not null)
             {
-                var silent = await SilentApprovalAsync(client, input, proof, ct).ConfigureAwait(false);
+                var (silent, correlationId) = await SilentApprovalAsync(client, input, proof, ct).ConfigureAwait(false);
                 if (silent is not null) return new GuardResult { Status = 200, Approved = silent };
+                parentCorrelationId = correlationId;
             }
             var step = await Steps.StartAsync(client, action, new StartOptions
             {
                 User = user, Details = details, ReferenceId = input.ReferenceId, Ip = input.Ip, UserAgent = input.UserAgent,
                 Enroll = input.Enroll, BrowserProof = proof, Context = input.Context,
+                DeviceRiskRequestId = input.DeviceRisk, ParentCorrelationId = parentCorrelationId, PasskeyCapable = input.PasskeyCapable,
             }, ct).ConfigureAwait(false);
             return Issue(step);
         }
@@ -1077,6 +1122,13 @@ public static class Guard
         {
             client.Log.Error("[Touchque] " + e.Message);
             return Misconfigured();
+        }
+        catch (TouchqueRiskUnavailableException e)
+        {
+            // The risk check gave no verdict and the workspace refuses then: nothing reached the phone.
+            // Same answer as an outage, plus when to try again and the case code.
+            return Error(503, new Step { State = "blocked", Reason = "unavailable", RetryAfter = e.RetryAfter, CaseCode = e.CaseCode },
+                "unavailable", "Two-factor approval is temporarily unavailable.");
         }
         // A mismatch here means Touchque holds another transaction than this request: fail closed, never a 500.
         catch (Exception e) when (e is TouchqueNetworkException or TouchqueApiException or TouchqueApprovalMismatchException)
@@ -1100,10 +1152,34 @@ public static class Guard
         Error(500, new Step { State = "blocked", Reason = "misconfigured" }, "misconfigured", "Two-factor approval is not configured correctly.");
 
     /// <summary>
-    /// Asks Touchque whether this known browser may sign in without the phone. Fails
-    /// closed: only an answer of exactly <c>prompt: false</c> approves.
+    /// The page's Device risk identification an adapter forwards (<see cref="GuardInput.DeviceRisk"/>):
+    /// <list type="bullet">
+    /// <item><paramref name="own"/> (the adapter's DeviceRisk option) set: what it returns;</item>
+    /// <item>otherwise the first non-empty of <paramref name="field"/> (the parsed body's
+    /// <c>touchque_request_id</c>, when the adapter has one; null otherwise) and
+    /// <paramref name="header"/> (<c>X-Touchque-Device</c>, null when absent); one that came empty
+    /// is sent as <c>""</c>.</item>
+    /// </list>
+    /// <paramref name="required"/> (the route's pages always carry the tag): an identification that
+    /// is absent is sent as <c>""</c> (<c>device_identification_missing</c>, measured only). Null:
+    /// nothing is sent.
     /// </summary>
-    private static async Task<Approval?> SilentApprovalAsync(TouchqueClient client, GuardInput input, string proof, CancellationToken ct)
+    public static string? DeviceRiskInput(Func<string?>? own, bool required, string? field, string? header)
+    {
+        string? value;
+        if (own is not null) value = own();
+        else if (!string.IsNullOrEmpty(field)) value = field;
+        else if (!string.IsNullOrEmpty(header)) value = header;
+        else value = field is not null || header is not null ? "" : null;
+        return value is null && required ? "" : value;
+    }
+
+    /// <summary>
+    /// Asks Touchque whether this known browser may sign in without the phone. Fails
+    /// closed: only an answer of exactly <c>prompt: false</c> approves; any error asks as usual.
+    /// When it asks, it returns the check's CorrelationId, for the push that follows.
+    /// </summary>
+    private static async Task<(Approval? Approval, string? CorrelationId)> SilentApprovalAsync(TouchqueClient client, GuardInput input, string proof, CancellationToken ct)
     {
         try
         {
@@ -1111,21 +1187,22 @@ public static class Guard
             {
                 ExternalUsername = input.User!, Type = input.Action, ClientIp = input.Ip, UserAgent = input.UserAgent, BrowserProof = proof,
                 Context = input.Context is { Count: > 0 } ? input.Context : null, MaxAgeSeconds = input.SilentSignIn?.MaxAgeSeconds,
+                DeviceRiskRequestId = input.DeviceRisk,
             }, ct).ConfigureAwait(false);
-            if (res.Prompt) return null;
-            return new Approval
+            if (res.Prompt) return (null, res.CorrelationId);
+            return (new Approval
             {
                 RequestId = "silent", User = input.User!, Action = input.Action,
                 Assurance = new Assurance { PhishingResistant = false, Method = "silent" },
                 ConfirmedVia = "SILENT",
                 // Nothing was sent to the phone; why Touchque let this known browser in.
                 Reasons = res.Reasons,
-            };
+            }, null);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             client.Log.Warn("[Touchque] silent sign-in check failed, asking the phone: " + SdkLog.Describe(e));
-            return null;
+            return (null, null);
         }
     }
 }
@@ -1283,10 +1360,23 @@ public sealed class LoginResource
     /// <summary>
     /// A push to the user's phone with every option: transaction details, the end
     /// user's IP and browser, number matching, the browser proof of silent sign-ins,
-    /// context for your Actions, security changes, a destination.
+    /// the page's Device risk identification, the silent check it follows
+    /// (<see cref="LoginRequestOptions.ParentCorrelationId"/>), context for your Actions,
+    /// security changes, a destination.
     /// With behavioral biometrics on, the answer has <see cref="LoginRequestResult.TelemetryToken"/>
-    /// for the <c>@touchque/web</c> widget.
+    /// for the <c>@touchque/web</c> widget. The answer has <c>CaseCode</c>, <c>Reasons</c> and
+    /// <c>RiskLevel</c>.
     /// </summary>
+    /// <example><code>
+    /// var device = Request.Form["touchque_request_id"].FirstOrDefault();
+    /// var risk = await tq.Risk.CheckAsync(new RiskCheckOptions { ExternalUsername = user, ClientIp = ip, DeviceRiskRequestId = device });
+    /// var sent = await tq.Login.RequestAsync(new LoginRequestOptions
+    /// {
+    ///     ExternalUsername = user, ClientIp = ip, DeviceRiskRequestId = device,
+    ///     ParentCorrelationId = risk.CorrelationId, // the push and the check are one sign-in
+    /// });
+    /// </code></example>
+    /// <exception cref="TouchqueRiskUnavailableException">503 risk_unavailable: the risk check could not answer and your workspace refuses then (retryable).</exception>
     public Task<LoginRequestResult> RequestAsync(LoginRequestOptions options, CancellationToken ct = default) =>
         _http.PostAsync<LoginRequestResult>("/login/request", options.ToJson(), ct);
 
@@ -1308,6 +1398,7 @@ public sealed class LoginResource
     /// <exception cref="TouchquePasskeyRequiredException">Only a passkey can approve (policy), or the user tapped Approve during a call (step_up).</exception>
     /// <exception cref="TouchqueRejectedException">The user rejected it.</exception>
     /// <exception cref="TouchqueTimeoutException">It expired or <see cref="LoginRequestOptions.Timeout"/> passed.</exception>
+    /// <exception cref="TouchqueRiskUnavailableException">503 risk_unavailable: the risk check could not answer and your workspace refuses then (retryable).</exception>
     public async Task<VerifyResult> VerifyAsync(LoginRequestOptions options, CancellationToken ct = default)
     {
         var sent = await RequestAsync(options, ct).ConfigureAwait(false);
@@ -1444,10 +1535,30 @@ public sealed record LoginRequestOptions
     /// </summary>
     public string? DeviceRisk { get; init; }
     /// <summary>
-    /// The Touchque Device Risk identification (from the Device Risk SDK's tag or identify call); optional.
-    /// Preferred over <see cref="DeviceRisk"/>; for this account only.
+    /// The Touchque Device Risk identification (from the Device Risk SDK's tag: its
+    /// <c>touchque_request_id</c> form field or the <c>X-Touchque-Device</c> header, or its identify
+    /// call), as it came; optional. Preferred over <see cref="DeviceRisk"/>; for this account only.
+    /// Sent whenever it is not null, <c>""</c> included (the page runs the tag and carried no
+    /// identification: device_identification_missing, measured only), cut to 64 characters. Leave it
+    /// null on pages without the tag.
     /// </summary>
     public string? DeviceRiskRequestId { get; init; }
+
+    /// <summary>
+    /// The sign-in this request belongs to: the <c>CorrelationId</c> of the <c>Risk.CheckAsync</c>
+    /// (or of the passkey sign-in step-up) that came before it for the same user, within 10
+    /// minutes. Touchque's risk engine then reads them as one sign-in; any other value is ignored.
+    /// Sent when not empty.
+    /// </summary>
+    public string? ParentCorrelationId { get; init; }
+
+    /// <summary>
+    /// Your page can run a passkey ceremony for this request (<c>@touchque/web</c>
+    /// <c>passkeys.approveLogin</c>). When Touchque's risk check asks for a phishing-resistant
+    /// approval and the user has a passkey, the request then waits for the passkey
+    /// (<c>RequiresPasskey</c>) instead of a push. Sent only when true.
+    /// </summary>
+    public bool PasskeyCapable { get; init; }
 
     /// <summary>
     /// A browser pairing by QR code (<see cref="TouchqueClient.QrPairings"/>), scanned and confirmed on the phone:
@@ -1505,7 +1616,9 @@ public sealed record LoginRequestOptions
         if (RequireBiometric) body["requireBiometric"] = true;
         if (RequireNumberMatch) body["requireNumberMatch"] = true;
         if (ChallengeDigits is 2 or 3) body["challengeDigits"] = ChallengeDigits.Value;
-        body.Put("expiresIn", ExpiresIn).Put("clientSignals", ClientSignals).Put("deviceRisk", string.IsNullOrEmpty(DeviceRisk) ? null : DeviceRisk).Put("deviceRiskRequestId", string.IsNullOrEmpty(DeviceRiskRequestId) ? null : DeviceRiskRequestId).Put("qrPairing", string.IsNullOrEmpty(QrPairing) ? null : QrPairing);
+        body.Put("expiresIn", ExpiresIn).Put("clientSignals", ClientSignals).Put("deviceRisk", string.IsNullOrEmpty(DeviceRisk) ? null : DeviceRisk).PutDeviceRiskRequestId(DeviceRiskRequestId).Put("qrPairing", string.IsNullOrEmpty(QrPairing) ? null : QrPairing);
+        body.Put("parentCorrelationId", ParentCorrelationId);
+        if (PasskeyCapable) body["passkeyCapable"] = true;
         if (Details is { Count: > 0 }) body["details"] = DetailsJson(Details);
         body.Put("browserProof", BrowserProof);
         if (Context is { Count: > 0 }) body["context"] = Json.ToNode(Context);
@@ -1560,6 +1673,8 @@ public sealed record LoginRequestResult : TouchqueObject
     public string? TelemetryToken { get; init; }
     public Canary? Canary { get; init; }
     public DestinationCheck? Destination { get; init; }
+    /// <summary>How risky Touchque's risk engine found the request, one of <see cref="Touchque.RiskLevel"/>; null from older servers.</summary>
+    public string? RiskLevel { get; init; }
 }
 
 public sealed record LoginStatus : TouchqueObject
@@ -1586,6 +1701,8 @@ public sealed record LoginStatus : TouchqueObject
     /// <summary>When the request expires (ISO 8601; a Vishing Shield escalation to a passkey extends it), null when the API did not say or sent no string.</summary>
     [System.Text.Json.Serialization.JsonConverter(typeof(LenientStringConverter))]
     public string? ExpiresAt { get; init; }
+    /// <summary>The request's risk level, one of <see cref="Touchque.RiskLevel"/>; null from older servers.</summary>
+    public string? RiskLevel { get; init; }
 }
 
 public sealed record VerifyResult : TouchqueObject
@@ -1733,6 +1850,24 @@ public sealed record RelayOptions<TRequest>
     /// about it is new; if nothing is, it succeeds at once with no push.
     /// </summary>
     public SilentSignInOptions? SilentSignIn { get; init; }
+
+    /// <summary>
+    /// The page's Device risk identification, forwarded by POST /login (the push and the silent
+    /// check), POST /passkey/authenticate/verify and passkey registration. Null (default): the
+    /// JSON body's <c>touchque_request_id</c>, then the <c>X-Touchque-Device</c> header
+    /// (<c>@touchque/web</c> sends it). A function is your own source; one that returns null
+    /// forwards nothing (unless <see cref="DeviceRiskRequired"/>), so <c>_ =&gt; null</c> turns it
+    /// off. The offline routes need none: Touchque links the push's. POST /login also says
+    /// <c>passkeyCapable</c>: this handler's /passkey/login routes run the passkey step.
+    /// </summary>
+    public Func<TRequest, string?>? DeviceRisk { get; init; }
+
+    /// <summary>
+    /// Your sign-in pages always carry the Device risk tag, so a request without the
+    /// identification is sent as <c>""</c> (<c>device_identification_missing</c>, measured only).
+    /// Default false.
+    /// </summary>
+    public bool DeviceRiskRequired { get; init; }
 }
 
 /// <summary>
@@ -1982,6 +2117,32 @@ public sealed class TouchqueGuardOptions
     public bool Enroll { get; set; } = true;
 
     /// <summary>
+    /// The page's Device risk identification. Null (default): a form post's
+    /// <c>touchque_request_id</c> field (read only when the request has form content), then the
+    /// <c>X-Touchque-Device</c> header (<c>@touchque/web</c> sends it), forwarded as it came on a
+    /// new attempt (the push and the silent check). A JSON body is never read here; to forward
+    /// its <c>touchque_request_id</c>, return it from here (the context has the bound arguments).
+    /// A function that returns null forwards nothing (unless <see cref="DeviceRiskRequired"/>),
+    /// so <c>_ =&gt; null</c> turns it off.
+    /// </summary>
+    public Func<TouchqueGuardContext, string?>? DeviceRisk { get; set; }
+
+    /// <summary>
+    /// This route's pages always carry the Device risk tag, so a request without the
+    /// identification is sent as <c>""</c> (<c>device_identification_missing</c>, measured only).
+    /// Default false.
+    /// </summary>
+    public bool DeviceRiskRequired { get; set; }
+
+    /// <summary>
+    /// Your page runs the passkey step (<c>@touchque/web</c> with the relay mounted, so
+    /// <c>passkeys.approveLogin</c> works): when Touchque's risk check asks for a
+    /// phishing-resistant approval and the user has a passkey, the step is the passkey instead
+    /// of a push. Default false.
+    /// </summary>
+    public bool PasskeyCapable { get; set; }
+
+    /// <summary>
     /// Your app's own JSON body for refused answers (status 400 or more: 401, 403, 408, 423,
     /// 429, 500, 503); never called for a 202 step or on approval. What it returns is written
     /// with your app's JSON options (MVC's for <c>[RequireTouchque]</c>). When that gives a JSON
@@ -2055,6 +2216,8 @@ internal static class TouchqueGuardRunner
             BrowserProof = options.SilentSignIn is null ? null : req.Header(Guard.BrowserHeader),
             SilentSignIn = options.SilentSignIn,
             Context = options.Context?.Invoke(context),
+            DeviceRisk = await DeviceRiskAsync(context, options).ConfigureAwait(false),
+            PasskeyCapable = options.PasskeyCapable,
         };
         var client = Client(http);
         var result = client is null ? Guard.WithoutClient(input) : await Guard.RunAsync(client, input, http.RequestAborted).ConfigureAwait(false);
@@ -2064,6 +2227,32 @@ internal static class TouchqueGuardRunner
             return null;
         }
         return Answer(http, result, options.ErrorBody, client, mvc);
+    }
+
+    /// <summary>
+    /// The page's Device risk identification: the DeviceRisk option's, else a form post's
+    /// <c>touchque_request_id</c> (the form is read once and kept, so the endpoint still gets it),
+    /// then the <c>X-Touchque-Device</c> header.
+    /// </summary>
+    private static async Task<string?> DeviceRiskAsync(TouchqueGuardContext context, TouchqueGuardOptions options)
+    {
+        var req = context.HttpContext.Request;
+        if (options.DeviceRisk is { } own) return Guard.DeviceRiskInput(() => own(context), options.DeviceRiskRequired, null, null);
+        string? field = null;
+        if (req.HasFormContentType)
+        {
+            try
+            {
+                var form = await req.ReadFormAsync(context.HttpContext.RequestAborted).ConfigureAwait(false);
+                if (form.TryGetValue(Guard.DeviceRiskField, out var values) && values.Count > 0) field = values[0];
+            }
+            catch (Exception e) when (e is InvalidDataException or IOException or BadHttpRequestException)
+            {
+                // A form that cannot be read carries no identification; the endpoint meets the same error.
+            }
+        }
+        var header = req.Headers[Guard.DeviceHeader];
+        return Guard.DeviceRiskInput(null, options.DeviceRiskRequired, field, header.Count == 0 ? null : header[0]);
     }
 
     /// <summary>The registered client (built once, then kept). Null while it cannot be built for a setup error (logged once).</summary>
@@ -2121,7 +2310,7 @@ internal static class TouchqueGuardRunner
 /// <summary>
 /// A guard result that is not an approval as its HTTP answer, exactly as <c>RequireTouchque</c>,
 /// <c>[RequireTouchque]</c> and <c>MapTouchqueRelay</c> send it (they share the code): the status,
-/// <c>Cache-Control: no-store</c>, <c>Retry-After</c> on 423 and 429, <c>X-Touchque-State</c> and
+/// <c>Cache-Control: no-store</c>, <c>Retry-After</c> on 423, 429 and a 503 <c>risk_unavailable</c>, <c>X-Touchque-State</c> and
 /// <c>X-Touchque-Reason</c> on a refusal, and the JSON body. For a guard inside your handler:
 /// <code>
 /// if (r.Approved is null) return r.ToResult();
@@ -3714,4 +3903,87 @@ public sealed class IdentityUsers
     /// <summary>A body that keeps explicit nulls (they remove metadata keys).</summary>
     private static JsonNode? JsonNodeWithNulls(object value) =>
         value is JsonNode n ? n.DeepClone() : System.Text.Json.JsonSerializer.SerializeToNode(value, KeepNulls);
+}
+
+// ─────────────────────────────────────────────────────────────
+// From src/Touchque/Resources/ActionTypes.cs — client.ActionTypes: action types: define/list, the category (6.1)
+// ─────────────────────────────────────────────────────────────
+
+using System.Text.Json.Nodes;
+using Touchque.Internal;
+
+namespace Touchque;
+
+/// <summary>
+/// Action types (LOGIN, SEND_MONEY…): what a user is asked to approve. Define them
+/// from code at start-up instead of clicking them into the dashboard.
+/// </summary>
+public sealed class ActionTypesResource
+{
+    /// <summary>The Second Thought questions an action type can ask (at most two).</summary>
+    public static readonly IReadOnlyList<string> SecondThoughtQuestions = new[]
+    {
+        "someone_guiding", "safe_account", "remote_access", "asked_for_code", "support_call",
+        "met_online", "promised_return", "know_recipient", "sim_in_hand",
+    };
+
+    /// <summary>
+    /// The categories an action type can have: a fixed list, so statistics group the
+    /// same way in every workspace. The API matches them case-insensitively and
+    /// stores them lower-case.
+    /// </summary>
+    public static readonly IReadOnlyList<string> Categories = new[]
+    {
+        "sign_in", "payment", "transfer", "account", "security", "data_access", "admin", "other",
+    };
+
+    private readonly TouchqueHttp _http;
+
+    internal ActionTypesResource(TouchqueHttp http) => _http = http;
+
+    /// <summary>
+    /// Creates the action type, or updates its name, description, critical flag,
+    /// Second Thought questions and category. Safe on every start-up: it never
+    /// re-enables a type an admin disabled. <paramref name="secondThought"/>: at most
+    /// two of <see cref="SecondThoughtQuestions"/>, asked on the phone before Approve
+    /// (a risky answer makes the approval provisional); an empty list turns them off,
+    /// null keeps what the dashboard has. <paramref name="category"/>: one of
+    /// <see cref="Categories"/>, for the statistics; an empty string clears it (sent
+    /// as null), null keeps what the dashboard has. Any other value is refused by the
+    /// API with a <see cref="TouchqueApiException"/> (400 <c>invalid_request</c>,
+    /// <c>field</c> <c>category</c> in <see cref="TouchqueApiException.Body"/>).
+    /// </summary>
+    public Task<ActionTypeInfo> DefineAsync(string type, string? name = null, string? description = null, bool? critical = null, SecondThought? secondThought = null, string? category = null, CancellationToken ct = default)
+    {
+        var body = new JsonObject { ["type"] = type, ["name"] = name ?? type };
+        if (description is not null) body["description"] = description;
+        body.Put("critical", critical);
+        if (secondThought is not null) body["secondThought"] = Json.ToNode(secondThought);
+        if (category is not null) body["category"] = category.Length == 0 ? null : category;
+        return _http.PostAsync<ActionTypeInfo>("/action-types", body, ct);
+    }
+
+    public Task<List<ActionTypeInfo>> ListAsync(CancellationToken ct = default) =>
+        _http.GetAsync<List<ActionTypeInfo>>("/action-types", null, ct);
+}
+
+/// <summary>Second Thought questions of an action type.</summary>
+public sealed record SecondThought
+{
+    public IReadOnlyList<string> Questions { get; init; } = Array.Empty<string>();
+    /// <summary><c>tr</c> or <c>en</c>.</summary>
+    public string? Locale { get; init; }
+}
+
+public sealed record ActionTypeInfo : TouchqueObject
+{
+    public string? Id { get; init; }
+    public string Type { get; init; } = "";
+    public string? Name { get; init; }
+    public string? Description { get; init; }
+    public bool Critical { get; init; }
+    public bool? Active { get; init; }
+    public SecondThought? SecondThought { get; init; }
+    /// <summary>One of <see cref="ActionTypesResource.Categories"/>, or null when it has none.</summary>
+    public string? Category { get; init; }
 }

@@ -1,6 +1,17 @@
 # Changelog
 
 
+
+## 4.8.1 (2026-12-01)
+
+Server SDKs 6.1.0 on all seven registries (sdks 78e6f17): action type categories, riskLevel, correlationId, the
+page's Device risk evidence on every channel, the 503 risk_unavailable refusal.
+
+- Server SDK bundles from 78e6f17; each types bundle now includes the SDK's ActionTypes resource, so get_sdk_types
+  answers the category constants (ACTION_TYPE_CATEGORIES, ActionTypeCategories, ActionTypes::CATEGORIES ...).
+  @touchque/web and @touchque/react keep their released 3.0.0 / 2.2.0 READMEs (78e6f17 has unreleased web text).
+- pick_sdk and the install lines: 6.1.0.
+- One get_sdk_types declaration up to 16,000 characters (PHP Guard is 12.8k in 6.1).
 ## 4.8.0 (2026-12-01)
 
 Action type categories and statistics (owner 2026-12-01, every customer). Needs touchque-dashboard-backend c0ca946

@@ -419,6 +419,9 @@ public final class StartOptions {
     String browserProof;
     Map<String, Object> context;
     boolean enroll = true;
+    String deviceRiskRequestId;
+    String parentCorrelationId;
+    boolean passkeyCapable;
 
     /** @param user the user in YOUR system */
     public StartOptions(String user) {
@@ -456,6 +459,28 @@ public final class StartOptions {
     /** For your Touchque Actions only ({@code event.context}). */
     public StartOptions context(Map<String, Object> v) {
         this.context = v;
+        return this;
+    }
+
+    /**
+     * The page's Device risk identification, as it came ({@code touchque_request_id} or
+     * {@code X-Touchque-Device}): sent whenever it is not null, {@code ""} included (the page should
+     * have carried one and did not), cut to 64 characters.
+     */
+    public StartOptions deviceRiskRequestId(String v) {
+        this.deviceRiskRequestId = v;
+        return this;
+    }
+
+    /** The silent check (or passkey step-up) this push follows: its {@code correlationId}. */
+    public StartOptions parentCorrelationId(String v) {
+        this.parentCorrelationId = v;
+        return this;
+    }
+
+    /** Your page can run the passkey step ({@code passkey_required}) for this request; sent only when true. */
+    public StartOptions passkeyCapable(boolean v) {
+        this.passkeyCapable = v;
         return this;
     }
 
@@ -501,7 +526,9 @@ public record Approval(String requestId, String user, String action, Assurance a
  * a waiting poll repeats the request's {@code expiresAt};</li>
  * <li>while the first-time linking QR is up: 202 {@code {"touchque": {"state": "enroll", "expiresAt": ...}}} without
  * {@code enroll}, keep showing that QR; a new one comes with {@code enroll.qrCodeDataUrl} about 15 s before it expires;</li>
- * <li>refused: 403 / 408 / 423 / 429 {@code {"touchque": {"state": ...}}}.</li>
+ * <li>refused: 403 / 408 / 423 / 429 {@code {"touchque": {"state": ...}}};</li>
+ * <li>unavailable: 503 {@code {"touchque": {"state": "blocked", "reason": "unavailable"}}}, with {@code retryAfter} and
+ * {@code caseCode} when the risk check gave no verdict and the workspace refuses then ({@code risk_unavailable}).</li>
  * </ul>
  * {@link #response} turns a result that is not an approval into its HTTP answer.
  */
@@ -511,6 +538,13 @@ public final class Guard {
     public static final String CODE_HEADER = "X-Touchque-Code";
     public static final String CODE_TYPE_HEADER = "X-Touchque-Code-Type";
     public static final String BROWSER_HEADER = "X-Touchque-Browser";
+    /**
+     * The page's Device risk identification ({@code @touchque/web} sends it). Adapters that have the
+     * parsed body read its {@link #DEVICE_RISK_FIELD} first.
+     */
+    public static final String DEVICE_HEADER = "X-Touchque-Device";
+    /** The form or JSON field the Device risk tag fills with the page's identification. */
+    public static final String DEVICE_RISK_FIELD = "touchque_request_id";
     /** On every refused answer (status 400 or more): the step's state. */
     public static final String STATE_HEADER = "X-Touchque-State";
     /** On a refused answer whose step has a reason: that reason. */
@@ -562,6 +596,8 @@ public final class Guard {
         String browserProof;
         SilentSignIn silentSignIn;
         Map<String, Object> context;
+        String deviceRisk;
+        boolean passkeyCapable;
         Supplier<Optional<Result>> beforeStart;
 
         public Input(String user, String action) {
@@ -650,6 +686,30 @@ public final class Guard {
         }
 
         /**
+         * The page's Device risk identification, as it came: the tag's {@code touchque_request_id}
+         * field or the {@code X-Touchque-Device} header (see {@link Guard#deviceRiskInput}). A new
+         * attempt sends it as {@code deviceRiskRequestId} on the push and on the silent check
+         * (whenever it is not null, {@code ""} included: the page should have carried one and did
+         * not, measured only); polls start nothing and send nothing. The push after a silent check
+         * that asked names the check's {@code correlationId} as its {@code parentCorrelationId}.
+         */
+        public Input deviceRisk(String v) {
+            this.deviceRisk = v;
+            return this;
+        }
+
+        /**
+         * Your page can run the passkey step ({@code passkey_required}, e.g. {@code @touchque/web}
+         * with the relay mounted). Sent as {@code passkeyCapable}: when Touchque's risk check asks
+         * for a phishing-resistant approval and the user has a passkey, the step is the passkey
+         * instead of a push.
+         */
+        public Input passkeyCapable(boolean v) {
+            this.passkeyCapable = v;
+            return this;
+        }
+
+        /**
          * Called at most once, only for the token of a first-time QR ({@code enroll} with its expiry),
          * right before the guard starts something instead of answering "keep the QR": a silent check
          * or a push once the phone is linked, or a new QR once the old one expired, is about to, or is
@@ -661,13 +721,17 @@ public final class Guard {
             return this;
         }
 
-        /** Reads the guard headers (token, offline switch, code, code type, browser proof) with a header getter. */
+        /**
+         * Reads the guard headers (token, offline switch, code, code type, browser proof, Device risk
+         * identification as it came, {@code ""} included) with a header getter.
+         */
         public Input headers(java.util.function.Function<String, String> header) {
             this.token = header.apply(TOKEN_HEADER);
             this.offline = "1".equals(header.apply(OFFLINE_HEADER));
             this.code = header.apply(CODE_HEADER);
             this.codeType = header.apply(CODE_TYPE_HEADER);
             this.browserProof = header.apply(BROWSER_HEADER);
+            this.deviceRisk = header.apply(DEVICE_HEADER);
             return this;
         }
     }
@@ -746,8 +810,8 @@ public final class Guard {
 
     /**
      * The HTTP answer of a guard result that is not an approval, as {@link #response} builds it:
-     * the status, the headers ({@code Cache-Control: no-store}, {@code Retry-After} on 423 and 429,
-     * {@code X-Touchque-State} and {@code X-Touchque-Reason} on a refusal) and the JSON body (an
+     * the status, the headers ({@code Cache-Control: no-store}, {@code Retry-After} on 423, 429 and a 503
+     * {@code risk_unavailable}, {@code X-Touchque-State} and {@code X-Touchque-Reason} on a refusal) and the JSON body (an
      * object, or what an {@link ErrorBody} returned: a string, a number, a list, null). Send the
      * body as JSON.
      */
@@ -1004,9 +1068,20 @@ public final class Login {
 
     /**
      * A push to the user's phone with every option: transaction details, the end user's IP and
-     * browser, number matching, the browser proof of silent sign-ins, context for your Actions,
-     * security changes, a destination, a QR pairing. With behavioral biometrics on, the answer has
-     * {@code telemetryToken} for the {@code @touchque/web} widget.
+     * browser, number matching, the browser proof of silent sign-ins, the page's Device risk
+     * identification, the silent check it follows ({@code parentCorrelationId}), context for your
+     * Actions, security changes, a destination, a QR pairing. With behavioral biometrics on, the answer
+     * has {@code telemetryToken} for the {@code @touchque/web} widget. The answer has
+     * {@code caseCode}, {@code reasons} and {@code riskLevel}.
+     *
+     * <pre>{@code
+     * String device = request.getParameter("touchque_request_id");
+     * Risk.CheckResult risk = tq.risk().check(new Risk.CheckOptions(user).clientIp(ip).deviceRiskRequestId(device));
+     * Login.RequestResult sent = tq.login().request(new LoginRequestOptions(user).clientIp(ip).deviceRiskRequestId(device)
+     *         .parentCorrelationId(risk.correlationId())); // the push and the check are one sign-in
+     * }</pre>
+     *
+     * @throws com.touchque.TouchqueRiskUnavailableException 503 risk_unavailable: the risk check could not answer and your workspace refuses then (retryable)
      */
     public RequestResult request(LoginRequestOptions options) {
         return TouchqueHttp.to(http.post("/login/request", options.toJson()), RequestResult.class);
@@ -1030,6 +1105,7 @@ public final class Login {
      * @throws TouchquePasskeyRequiredException only a passkey can approve (policy), or the user tapped Approve during a call (step_up)
      * @throws TouchqueRejectedException the user rejected it
      * @throws TouchqueTimeoutException it expired or the timeout passed
+     * @throws com.touchque.TouchqueRiskUnavailableException 503 risk_unavailable: the risk check could not answer and your workspace refuses then (retryable)
      */
     public VerifyResult verify(LoginRequestOptions options) {
         RequestResult sent = TouchqueHttp.to(http.post("/login/request", options.toJson(false)), RequestResult.class);
@@ -1130,27 +1206,43 @@ public final class Login {
      * The answer of {@code POST /login/request}. {@code challengeCode}: the number to show with
      * number matching. {@code caseCode}: the "Why?" code of this decision. {@code requiresPasskey}:
      * a phishing-resistant policy demands a passkey, no push was sent. {@code destination}:
-     * {@code {known, lookalike}} when you sent one.
+     * {@code {known, lookalike}} when you sent one. {@code riskLevel}: how risky Touchque's risk
+     * engine found the request, one of {@link com.touchque.RiskLevel} (null from older servers).
      */
     public record RequestResult(String requestId, String challengeCode, String message, String expiresAt, String caseCode,
-                                List<RiskReason> reasons, boolean requiresPasskey, String telemetryToken, JsonNode canary, JsonNode destination) {
+                                List<RiskReason> reasons, boolean requiresPasskey, String telemetryToken, JsonNode canary, JsonNode destination,
+                                String riskLevel) {
+        /** The answer without {@code riskLevel} (null), as before it was added. */
+        public RequestResult(String requestId, String challengeCode, String message, String expiresAt, String caseCode,
+                             List<RiskReason> reasons, boolean requiresPasskey, String telemetryToken, JsonNode canary, JsonNode destination) {
+            this(requestId, challengeCode, message, expiresAt, caseCode, reasons, requiresPasskey, telemetryToken, canary, destination, null);
+        }
     }
 
     /**
      * Where a request is: {@code status} PENDING, CONFIRMED, REJECTED or EXPIRED. {@code provisional}:
      * Vishing Shield, approved during a call and waiting for the phone to re-confirm.
      * {@code expiresAt}: when the request expires (ISO 8601; a Vishing Shield escalation to a passkey
-     * extends it), null when the API did not say.
+     * extends it), null when the API did not say. {@code riskLevel}: the request's {@link com.touchque.RiskLevel}
+     * (null from older servers).
      */
     public record Status(String status, String externalUsername, String type, String referenceId, List<LoginDetail> details, boolean consumed,
                          boolean requiresPasskey, String confirmedVia, Assurance assurance, String rejectReason, boolean provisional,
-                         String reconfirmedAt, boolean revoked, String revokeReason, JsonNode reply, String expiresAt) {
-        /** The answer without {@code expiresAt} (null), as before it was added. */
+                         String reconfirmedAt, boolean revoked, String revokeReason, JsonNode reply, String expiresAt, String riskLevel) {
+        /** The answer without {@code riskLevel} (null), as before it was added. */
+        public Status(String status, String externalUsername, String type, String referenceId, List<LoginDetail> details, boolean consumed,
+                      boolean requiresPasskey, String confirmedVia, Assurance assurance, String rejectReason, boolean provisional,
+                      String reconfirmedAt, boolean revoked, String revokeReason, JsonNode reply, String expiresAt) {
+            this(status, externalUsername, type, referenceId, details, consumed, requiresPasskey, confirmedVia, assurance, rejectReason, provisional,
+                    reconfirmedAt, revoked, revokeReason, reply, expiresAt, null);
+        }
+
+        /** The answer without {@code expiresAt} and {@code riskLevel} (null), as before they were added. */
         public Status(String status, String externalUsername, String type, String referenceId, List<LoginDetail> details, boolean consumed,
                       boolean requiresPasskey, String confirmedVia, Assurance assurance, String rejectReason, boolean provisional,
                       String reconfirmedAt, boolean revoked, String revokeReason, JsonNode reply) {
             this(status, externalUsername, type, referenceId, details, consumed, requiresPasskey, confirmedVia, assurance, rejectReason, provisional,
-                    reconfirmedAt, revoked, revokeReason, reply, null);
+                    reconfirmedAt, revoked, revokeReason, reply, null, null);
         }
     }
 
@@ -1174,6 +1266,8 @@ public final class LoginRequestOptions {
     private String clientSignals;
     private String deviceRisk;
     private String deviceRiskRequestId;
+    private String parentCorrelationId;
+    private boolean passkeyCapable;
     private String qrPairing;
     private ObjectNode reply;
     private List<LoginDetail> details;
@@ -1257,11 +1351,36 @@ public final class LoginRequestOptions {
     }
 
     /**
-     * The Touchque Device Risk identification (from the Device Risk SDK's tag or identify call); optional.
-     * Preferred over {@link #deviceRisk(String)}; for this account only.
+     * The Touchque Device Risk identification (from the Device Risk SDK's tag: its
+     * {@code touchque_request_id} form field or the {@code X-Touchque-Device} header, or its identify
+     * call), as it came; optional. Preferred over {@link #deviceRisk(String)}; for this account only.
+     * Sent whenever it is not null, {@code ""} included (the page runs the tag and carried no
+     * identification: device_identification_missing, measured only), cut to 64 characters. Leave it
+     * null on pages without the tag.
      */
     public LoginRequestOptions deviceRiskRequestId(String v) {
         this.deviceRiskRequestId = v;
+        return this;
+    }
+
+    /**
+     * The sign-in this request belongs to: the {@code correlationId} of the {@code risk.check} (or of
+     * the passkey sign-in step-up) that came before it for the same user, within 10 minutes. Touchque's
+     * risk engine then reads them as one sign-in; any other value is ignored. Sent when not empty.
+     */
+    public LoginRequestOptions parentCorrelationId(String v) {
+        this.parentCorrelationId = v;
+        return this;
+    }
+
+    /**
+     * Your page can run a passkey ceremony for this request ({@code @touchque/web}
+     * {@code passkeys.approveLogin}). When Touchque's risk check asks for a phishing-resistant approval
+     * and the user has a passkey, the request then waits for the passkey ({@code requiresPasskey})
+     * instead of a push. Sent only when true.
+     */
+    public LoginRequestOptions passkeyCapable(boolean v) {
+        this.passkeyCapable = v;
         return this;
     }
 
@@ -1385,7 +1504,9 @@ public final class LoginRequestOptions {
         Json.put(body, "qrPairing", qrPairing);
         if (reply != null) body.set("reply", reply.deepCopy());
         Json.put(body, "deviceRisk", deviceRisk);
-        Json.put(body, "deviceRiskRequestId", deviceRiskRequestId);
+        RiskEvidence.putDeviceRiskRequestId(body, deviceRiskRequestId);
+        Json.put(body, "parentCorrelationId", parentCorrelationId);
+        if (passkeyCapable) body.put("passkeyCapable", true);
         if (details != null && !details.isEmpty()) body.set("details", detailsJson(details));
         Json.put(body, "browserProof", browserProof);
         if (context != null && !context.isEmpty()) body.set("context", Json.toNode(context));
@@ -1427,6 +1548,8 @@ public final class RelayOptions<T> {
     Function<T, List<LoginDetail>> getDetails;
     AuthenticatedCallback<T> onAuthenticated;
     Guard.SilentSignIn silentSignIn;
+    Function<T, String> deviceRisk;
+    boolean deviceRiskRequired;
 
     /** @param getUserId the signed-in user, for the routes that need one (enrollment, passkey management) */
     public RelayOptions(Function<T, String> getUserId) {
@@ -1480,6 +1603,29 @@ public final class RelayOptions<T> {
      */
     public RelayOptions<T> silentSignIn(Guard.SilentSignIn v) {
         this.silentSignIn = v;
+        return this;
+    }
+
+    /**
+     * The page's Device risk identification, forwarded by POST /login (the push and the silent
+     * check), POST /passkey/authenticate/verify and passkey registration. Null (default): the JSON
+     * body's {@code touchque_request_id}, then the {@code X-Touchque-Device} header
+     * ({@code @touchque/web} sends it). A function is your own source; one that returns null
+     * forwards nothing (unless {@link #deviceRiskRequired}), so {@code r -> null} turns it off. The
+     * offline routes need none: Touchque links the push's. POST /login also says
+     * {@code passkeyCapable}: this handler's /passkey/login routes run the passkey step.
+     */
+    public RelayOptions<T> deviceRisk(Function<T, String> v) {
+        this.deviceRisk = v;
+        return this;
+    }
+
+    /**
+     * Your sign-in pages always carry the Device risk tag, so a request without the identification
+     * is sent as {@code ""} ({@code device_identification_missing}, measured only). Default false.
+     */
+    public RelayOptions<T> deviceRiskRequired(boolean v) {
+        this.deviceRiskRequired = v;
         return this;
     }
 }
@@ -1622,6 +1768,9 @@ public final class TouchqueGuardOptions {
     private Guard.SilentSignIn silentSignIn;
     private boolean enroll = true;
     private TouchqueErrorBody errorBody;
+    private Function<TouchqueGuardContext, String> deviceRisk;
+    private boolean deviceRiskRequired;
+    private boolean passkeyCapable;
 
     private TouchqueGuardOptions(String action) {
         this.action = action;
@@ -1677,6 +1826,38 @@ public final class TouchqueGuardOptions {
         return this;
     }
 
+    /**
+     * The page's Device risk identification. Null (default): the {@code X-Touchque-Device} header
+     * ({@code @touchque/web} sends it), forwarded as it came on a new attempt (the push and the
+     * silent check). The body is never read here; to forward a form's or JSON body's
+     * {@code touchque_request_id}, return it from here (the context has the method's arguments,
+     * {@code @RequestBody} included). A function that returns null forwards nothing (unless
+     * {@link #deviceRiskRequired}), so {@code c -> null} turns it off.
+     */
+    public TouchqueGuardOptions deviceRisk(Function<TouchqueGuardContext, String> v) {
+        this.deviceRisk = v;
+        return this;
+    }
+
+    /**
+     * This route's pages always carry the Device risk tag, so a request without the identification
+     * is sent as {@code ""} ({@code device_identification_missing}, measured only). Default false.
+     */
+    public TouchqueGuardOptions deviceRiskRequired(boolean v) {
+        this.deviceRiskRequired = v;
+        return this;
+    }
+
+    /**
+     * Your page runs the passkey step ({@code @touchque/web} with the relay mounted, so
+     * {@code passkeys.approveLogin} works): when Touchque's risk check asks for a phishing-resistant
+     * approval and the user has a passkey, the step is the passkey instead of a push. Default false.
+     */
+    public TouchqueGuardOptions passkeyCapable(boolean v) {
+        this.passkeyCapable = v;
+        return this;
+    }
+
     /** Your own body for this action's refusals (400 or more), instead of the {@link TouchqueErrorBody} bean's or the default one. */
     public TouchqueGuardOptions errorBody(TouchqueErrorBody v) {
         this.errorBody = v;
@@ -1709,6 +1890,18 @@ public final class TouchqueGuardOptions {
 
     TouchqueErrorBody errorBody() {
         return errorBody;
+    }
+
+    Function<TouchqueGuardContext, String> deviceRisk() {
+        return deviceRisk;
+    }
+
+    boolean deviceRiskRequired() {
+        return deviceRiskRequired;
+    }
+
+    boolean passkeyCapable() {
+        return passkeyCapable;
     }
 }
 
@@ -3402,5 +3595,129 @@ public final class Identity {
             q.put("limit", limit);
             return http.get(u(userId) + "/logs", q);
         }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+// From touchque-java .../resources/ActionTypes.java — tq.actionTypes(): action types: define/list, the category (6.1)
+// ─────────────────────────────────────────────────────────────
+
+package com.touchque.resources;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.touchque.internal.Json;
+import com.touchque.internal.TouchqueHttp;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Action types (LOGIN, SEND_MONEY…): what a user is asked to approve. Define them from code at
+ * start-up instead of clicking them into the dashboard.
+ */
+public final class ActionTypes {
+    /** The Second Thought questions an action type can ask (at most two). */
+    public static final List<String> SECOND_THOUGHT_QUESTIONS = List.of(
+            "someone_guiding", "safe_account", "remote_access", "asked_for_code", "support_call",
+            "met_online", "promised_return", "know_recipient", "sim_in_hand");
+
+    /**
+     * The categories an action type can have: a fixed list, so the action type statistics
+     * (dashboard: Action types, Statistics) group the same way for every workspace. Touchque matches
+     * them case-insensitively and stores them lower-case.
+     */
+    public static final List<String> CATEGORIES = List.of(
+            "sign_in", "payment", "transfer", "account", "security", "data_access", "admin", "other");
+
+    private final TouchqueHttp http;
+
+    /** Internal: use {@code tq.actionTypes()}. */
+    public ActionTypes(TouchqueHttp http) {
+        this.http = http;
+    }
+
+    /** Second Thought questions of an action type; {@code locale} tr or en. */
+    public record SecondThought(List<String> questions, String locale) {
+    }
+
+    /**
+     * An action type as {@link #define} and {@link #list} return it. {@code category}: one of
+     * {@link #CATEGORIES}, or null when it has none (or the server is older); {@code secondThought}
+     * the stored questions ({@code {questions, locale}}) or null; {@code raw} the whole JSON object.
+     */
+    public record ActionType(String id, String type, String name, String description, boolean critical, boolean active,
+                             String category, JsonNode secondThought, JsonNode raw) {
+        /**
+         * Reads one action type from the JSON of {@link #define} or an element of {@link #list}.
+         * Null when it is null or not an object. Lenient: a field that is missing or of the wrong
+         * type is null (false for {@code critical} and {@code active}); it never throws.
+         */
+        public static ActionType of(JsonNode json) {
+            if (json == null || !json.isObject()) return null;
+            JsonNode st = json.get("secondThought");
+            return new ActionType(Json.str(json, "id"), Json.str(json, "type"), Json.str(json, "name"), Json.str(json, "description"),
+                    Json.bool(json, "critical"), Json.bool(json, "active"), Json.str(json, "category"),
+                    st != null && st.isObject() ? st : null, json);
+        }
+
+        /** Every action type of a {@link #list} answer; empty when it is not an array. */
+        public static List<ActionType> listOf(JsonNode array) {
+            List<ActionType> out = new ArrayList<>();
+            if (array != null && array.isArray()) {
+                for (JsonNode x : array) {
+                    ActionType t = of(x);
+                    if (t != null) out.add(t);
+                }
+            }
+            return out;
+        }
+    }
+
+    /**
+     * Creates the action type, or updates its name, description, critical flag and Second Thought
+     * questions. Safe on every start-up: it never re-enables a type an admin disabled.
+     * {@code secondThought}: at most two of {@link #SECOND_THOUGHT_QUESTIONS}, asked on the phone
+     * before Approve (a risky answer makes the approval provisional); an empty list turns them off,
+     * null keeps what the dashboard has. Null name: the type.
+     */
+    public JsonNode define(String type, String name, String description, Boolean critical, SecondThought secondThought) {
+        return define(type, name, description, critical, secondThought, null);
+    }
+
+    /**
+     * {@link #define(String, String, String, Boolean, SecondThought)} with a category.
+     * {@code category}: one of {@link #CATEGORIES} (case does not matter), sent as given; an empty
+     * string clears it (sent as {@code null}); null keeps what the dashboard has. Touchque refuses
+     * any other value with a {@link com.touchque.TouchqueApiException} (400 {@code invalid_request},
+     * {@code body().get("field")} {@code category}). Read it back with {@link ActionType#of}.
+     */
+    public JsonNode define(String type, String name, String description, Boolean critical, SecondThought secondThought, String category) {
+        ObjectNode body = Json.object().put("type", type).put("name", name != null ? name : type);
+        if (description != null) body.put("description", description);
+        Json.put(body, "critical", critical);
+        if (secondThought != null) {
+            ObjectNode st = Json.object();
+            ArrayNode q = Json.array();
+            if (secondThought.questions() != null) secondThought.questions().forEach(q::add);
+            st.set("questions", q);
+            Json.put(st, "locale", secondThought.locale());
+            body.set("secondThought", st);
+        }
+        if (category != null) {
+            if (category.isEmpty()) body.putNull("category");
+            else body.put("category", category);
+        }
+        return http.post("/action-types", body);
+    }
+
+    /** Creates or updates the action type with its name. */
+    public JsonNode define(String type, String name, boolean critical) {
+        return define(type, name, null, critical, null);
+    }
+
+    /** Every action type: a JSON array. */
+    public JsonNode list() {
+        return http.get("/action-types");
     }
 }

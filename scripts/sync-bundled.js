@@ -193,6 +193,9 @@ write("node", "types.ts", [
   "",
   sep("//", "From src/resources/Identity.ts — tq.identity: Touchque Login admin: passkey domain, user store, custom domains"),
   read("touchque-node", "src", "resources", "Identity.ts").trimEnd(),
+  "",
+  sep("//", "From src/resources/ActionTypes.ts — tq.actionTypes: action types: define/list, the category (6.1)"),
+  read("touchque-node", "src", "resources", "ActionTypes.ts").trimEnd(),
 ].join("\n"));
 
 // python
@@ -250,6 +253,9 @@ write("python", "types.py", [
   "",
   sep("#", "From touchque/resources/identity.py — tq.identity: Touchque Login admin: passkey domain, user store, custom domains"),
   read("touchque-python", "touchque", "resources", "identity.py").trimEnd(),
+  "",
+  sep("#", "From touchque/resources/action_types.py — tq.action_types: action types: define/list, the category (6.1)"),
+  read("touchque-python", "touchque", "resources", "action_types.py").trimEnd(),
 ].join("\n"));
 
 // php
@@ -315,6 +321,9 @@ write("php", "types.php", [
   stripPhpOpen(read("touchque-php", "src", "Resources", "Identity.php")).trimEnd(),
   "",
   stripPhpOpen(read("touchque-php", "src", "Resources", "Identity", "IdentityCustomDomains.php")).trimEnd(),
+  "",
+  sep("//", "From src/Resources/ActionTypes.php — $tq->actionTypes: action types: define/list, the category (6.1)"),
+  stripPhpOpen(read("touchque-php", "src", "Resources", "ActionTypes.php")).trimEnd(),
 ].join("\n"));
 
 // go
@@ -361,6 +370,9 @@ write("go", "types.go", [
   "",
   sep("//", "From touchque/identity.go — client.Identity: Touchque Login admin: passkey domain, user store, custom domains"),
   read("touchque-go", "touchque", "identity.go").trimEnd(),
+  "",
+  sep("//", "From touchque/action_types.go — client.ActionTypes: action types: define/list, the category (6.1)"),
+  read("touchque-go", "touchque", "action_types.go").trimEnd(),
 ].join("\n"));
 
 // dotnet
@@ -413,6 +425,9 @@ write("dotnet", "types.cs", [
   "",
   sep("//", "From src/Touchque/Resources/Identity.cs — client.Identity: Touchque Login admin: passkey domain, user store, custom domains"),
   read("touchque-dotnet", "src", "Touchque", "Resources", "Identity.cs").trimEnd(),
+  "",
+  sep("//", "From src/Touchque/Resources/ActionTypes.cs — client.ActionTypes: action types: define/list, the category (6.1)"),
+  read("touchque-dotnet", "src", "Touchque", "Resources", "ActionTypes.cs").trimEnd(),
 ].join("\n"));
 
 // ruby
@@ -459,6 +474,9 @@ write("ruby", "types.rb", [
   "",
   sep("#", "From lib/touchque/resources/identity.rb — client.identity: Touchque Login admin: passkey domain, user store, custom domains"),
   read("touchque-ruby", "lib", "touchque", "resources", "identity.rb").trimEnd(),
+  "",
+  sep("#", "From lib/touchque/resources/actions.rb — client.action_types (and Touchque Actions): action types: define/list, the category (6.1)"),
+  read("touchque-ruby", "lib", "touchque", "resources", "actions.rb").trimEnd(),
 ].join("\n"));
 
 // java
@@ -537,6 +555,9 @@ write("java", "types.java", [
   "",
   sep("//", "From touchque-java .../resources/Identity.java — tq.identity(): Touchque Login admin: passkey domain, user store, custom domains"),
   read("touchque-java", "touchque-java", "src", "main", "java", "com", "touchque", "resources", "Identity.java").trimEnd(),
+  "",
+  sep("//", "From touchque-java .../resources/ActionTypes.java — tq.actionTypes(): action types: define/list, the category (6.1)"),
+  read("touchque-java", "touchque-java", "src", "main", "java", "com", "touchque", "resources", "ActionTypes.java").trimEnd(),
 ].join("\n"));
 
 // The browser SDKs (remote server: get_touchque_docs language "web" / "react", and the docs search).

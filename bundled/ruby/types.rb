@@ -61,10 +61,14 @@ module Touchque
     # step["enroll"]["qrCodeDataUrl"] so the user links the Touchque app first.
     # +ip+, +user_agent+: the browser's, for the push and for a linking QR (the phone shows
     # where the QR was asked for). +browser_proof+ (silent sign-ins): the X-Touchque-Browser
-    # header, passed through.
-    def start(action, user, details: nil, reference_id: nil, ip: nil, user_agent: nil, browser_proof: nil, context: nil)
+    # header, passed through. +device_risk_request_id+ (the page's Device risk identification
+    # as it came), +parent_correlation_id+ (the silent check this push follows) and
+    # +passkey_capable+: as login.request takes them.
+    def start(action, user, details: nil, reference_id: nil, ip: nil, user_agent: nil, browser_proof: nil, context: nil,
+              device_risk_request_id: nil, parent_correlation_id: nil, passkey_capable: false)
       Steps.start(self, action, user, details: details, reference_id: reference_id, ip: ip, user_agent: user_agent,
-                                      browser_proof: browser_proof, context: context)
+                                      browser_proof: browser_proof, context: context, device_risk_request_id: device_risk_request_id,
+                                      parent_correlation_id: parent_correlation_id, passkey_capable: passkey_capable)
     end
 
     # Where a started approval is now: waiting, approved, rejected, expired...
@@ -116,7 +120,7 @@ module Touchque
       super(message || @data["message"] || @data["error"] || "Touchque API error: HTTP #{status}")
     end
 
-    # Machine-readable error code, e.g. "device_not_linked".
+    # Machine-readable error code, e.g. "device_not_linked" (see ErrorCodes).
     def code
       @data["code"]
     end
@@ -126,7 +130,13 @@ module Touchque
       @data["error"]
     end
 
-    # Why a request was refused (offline codes, blocked requests).
+    # The request field a 400 +invalid_request+ names (e.g. "category"), or nil.
+    def field
+      @data["field"].is_a?(String) ? @data["field"] : nil
+    end
+
+    # Why a request was refused (offline codes, blocked requests). With code passkey_required or
+    # blocked: what lies behind it ("action": one of your Touchque Actions, "risk"...).
     def reason
       @data["reason"].is_a?(String) ? @data["reason"] : nil
     end
@@ -136,9 +146,14 @@ module Touchque
       @data["attemptsLeft"]
     end
 
-    # Seconds to wait before retrying (429 / 423).
+    # Seconds to wait before retrying (429 / 423, 503 risk_unavailable).
     def retry_after
       @data["retryAfter"]
+    end
+
+    # Whether the same call can succeed when tried again later (RiskUnavailableError).
+    def retryable?
+      false
     end
 
     # "Why?" case code of a refusal (+K7P-2QX+): show it to the user ("Tell your
@@ -152,11 +167,50 @@ module Touchque
       @data["route"]
     end
 
-    # The error for an answer: a FeatureError subclass for the three feature
-    # codes, else APIError.
+    # The error for an answer: RiskUnavailableError for risk_unavailable, a FeatureError
+    # subclass for the three feature codes, else APIError.
     def self.for(status, data = nil, message = nil)
+      if data.is_a?(Hash) && [data["code"], data["error"]].include?(ErrorCodes::RISK_UNAVAILABLE)
+        return RiskUnavailableError.new(status, data, message)
+      end
+
       klass = data.is_a?(Hash) ? FeatureError::BY_ERROR[data["error"]] : nil
       (klass || APIError).new(status, data, message)
+    end
+  end
+
+  # +code+ values of refusals a risk-aware integration branches on (APIError#code, and the
+  # "reason" of an offline code that was not approved). Others exist: treat a code you do not
+  # know as a refusal. New codes are added in minor versions.
+  module ErrorCodes
+    # 503: Touchque's risk check could not answer and your workspace's setting for that
+    # (riskCheckUnavailable) refuses this sign-in. Retryable: RiskUnavailableError.
+    RISK_UNAVAILABLE = "risk_unavailable"
+    # 403: your workspace accepts only a phone that proved it runs the genuine app (attestation) here.
+    PHONE_NOT_ATTESTED = "phone_not_attested"
+    # 403: only a passkey may approve this; reason "action" (one of your Touchque Actions) or "risk" (the risk check).
+    PASSKEY_REQUIRED = "passkey_required"
+    # 403: refused; reason says by what: "action" (one of your Touchque Actions), "risk", "geo_policy", "access_policy", "provisional"...
+    BLOCKED = "blocked"
+    # 400: requestedBy is for Touchque's own platform only; the SDKs never send it.
+    REQUESTED_BY_NOT_ALLOWED = "requested_by_not_allowed"
+  end
+
+  # Touchque's risk check could not answer and your workspace's "When the risk check cannot
+  # answer" setting (riskCheckUnavailable: refuse, or refuse for critical actions) refuses this
+  # sign-in (HTTP 503 risk_unavailable). Nothing was sent to the phone. Retryable: try again after
+  # +retry_after+ seconds; show +case_code+ if it keeps happening. An APIError, so existing
+  # +rescue+ blocks still catch it.
+  class RiskUnavailableError < APIError
+    # Seconds to wait before trying again (the API's retryAfter, else 30).
+    def retry_after
+      wait = @data["retryAfter"]
+      (wait.is_a?(Integer) || wait.is_a?(Float)) && wait.finite? && wait.positive? ? wait : 30
+    end
+
+    # Always true: the same call can succeed once the risk check answers again.
+    def retryable?
+      true
     end
   end
 
@@ -365,14 +419,23 @@ module Touchque
     # Starts an approval for +action+; never waits. A user with no phone linked gets the
     # linking QR ("enroll"); with enroll: false, {"state" => "enroll", "reason" => "enrollment_off"}.
     # +ip+ and +user_agent+ (the browser's) go with the push and with a linking QR.
-    def start(client, action, user, details: nil, reference_id: nil, ip: nil, user_agent: nil, enroll: true, browser_proof: nil, context: nil)
+    # device_risk_request_id: the page's Device risk identification as it came (touchque_request_id
+    # or X-Touchque-Device), sent whenever it is a String ("" says the page should have carried one
+    # and did not), cut to 64 characters. parent_correlation_id: the silent check (or passkey
+    # step-up) this push follows. passkey_capable: your page can run the passkey step for it.
+    # Raises RiskUnavailableError (retryable?, retry_after, case_code) when the risk check gave no
+    # verdict and the workspace refuses then; the guards answer it as 503 unavailable with retryAfter.
+    def start(client, action, user, details: nil, reference_id: nil, ip: nil, user_agent: nil, enroll: true, browser_proof: nil, context: nil,
+              device_risk_request_id: nil, parent_correlation_id: nil, passkey_capable: false)
       raise ConfigError, "start() needs the user id" if user.to_s.empty?
 
       norm = Details.normalize(details)
       norm = nil if norm.empty?
       begin
         res = client.login.request(user, type: action, reference_id: reference_id, client_ip: ip, user_agent: user_agent,
-                                         details: norm, browser_proof: browser_proof, context: context)
+                                         details: norm, browser_proof: browser_proof, context: context,
+                                         device_risk_request_id: device_risk_request_id, parent_correlation_id: parent_correlation_id,
+                                         passkey_capable: passkey_capable == true)
         canary = res.dig("canary", "url").is_a?(String) ? { "url" => res.dig("canary", "url") } : nil
         if res["requiresPasskey"]
           step = { "state" => "passkey_required", "requestId" => res["requestId"], "expiresAt" => res["expiresAt"], "details" => norm }.merge(why(res))
@@ -547,13 +610,18 @@ module Touchque
   # run(nil, ...) uses default_client (Touchque.client; set with default_client=); response(result)
   # gives the Rack-style answer to send.
   # Request headers the browser sends back: X-Touchque-Token, X-Touchque-Offline: 1,
-  # X-Touchque-Code (+ X-Touchque-Code-Type: totp), X-Touchque-Browser (silent sign-ins).
+  # X-Touchque-Code (+ X-Touchque-Code-Type: totp), X-Touchque-Browser (silent sign-ins),
+  # X-Touchque-Device (the page's Device risk identification; adapters that have the parsed
+  # body read its touchque_request_id field first).
   module Guard
     TOKEN_HEADER = "X-Touchque-Token"
     OFFLINE_HEADER = "X-Touchque-Offline"
     CODE_HEADER = "X-Touchque-Code"
     CODE_TYPE_HEADER = "X-Touchque-Code-Type"
     BROWSER_HEADER = "X-Touchque-Browser"
+    DEVICE_HEADER = "X-Touchque-Device"
+    # The form or JSON field the Device risk tag fills with the page's identification.
+    DEVICE_RISK_FIELD = "touchque_request_id"
 
     TOKEN_TTL_MS = 10 * 60 * 1000
     MAX_BROWSER_PROOF = 4096
@@ -581,14 +649,47 @@ module Touchque
 
     module_function
 
-    # The guard headers from a header getter (name => value or nil).
+    # The guard headers from a header getter (name => value or nil). device_risk is the
+    # X-Touchque-Device header as it came ("" included), else nil; adapters then apply their
+    # device_risk options with device_risk_input.
     def input_from_headers(get)
+      device = get.call(DEVICE_HEADER)
       {
         token: presence(get.call(TOKEN_HEADER)),
         offline: %w[1 true].include?(get.call(OFFLINE_HEADER)),
         code: presence(get.call(CODE_HEADER)),
-        code_type: presence(get.call(CODE_TYPE_HEADER))
+        code_type: presence(get.call(CODE_TYPE_HEADER)),
+        device_risk: device.is_a?(String) ? device : nil
       }
+    end
+
+    # The page's Device risk identification an adapter forwards (run's device_risk):
+    # - +source+ false: none;
+    # - +source+ callable: what +call+ gives for it (default: source.call), a String only;
+    # - otherwise the first non-empty String of +found+ (the parsed body's field first, then the
+    #   header), else "" when one of them was an empty String.
+    # With +required+ (the route's pages always carry the tag), an identification that is absent
+    # becomes "": the page should have carried one (device_identification_missing, measured only).
+    def device_risk_input(source, required, found, call: ->(fn) { fn.call })
+      return nil if source == false
+
+      value = if source.respond_to?(:call) || source.is_a?(Symbol)
+                own = call.call(source)
+                own.is_a?(String) ? own : nil
+              else
+                strings = found.call.select { |v| v.is_a?(String) }
+                strings.find { |v| !v.empty? } || (strings.empty? ? nil : "")
+              end
+      value.nil? && required == true ? "" : value
+    end
+
+    # The touchque_request_id field of a parsed body (a Hash or ActionController::Parameters).
+    def device_risk_field(body)
+      return nil unless body.respond_to?(:[]) && !body.is_a?(String) && !body.is_a?(Array)
+
+      body[DEVICE_RISK_FIELD]
+    rescue StandardError
+      nil
     end
 
     # +silent_sign_in+: false/nil (default), true, or { max_age_seconds: Integer >= 0 }.
@@ -627,7 +728,7 @@ module Touchque
     end
 
     # The headers for a result that is not an approval: Cache-Control: no-store,
-    # Retry-After when the step has one (423, 429) and, for status >= 400,
+    # Retry-After when the step has one (423, 429, and a 503 risk_unavailable) and, for status >= 400,
     # X-Touchque-State plus X-Touchque-Reason when the step has a reason. @touchque/web
     # rebuilds the step from them when a body has no "touchque" key; cross-origin pages
     # need them in Access-Control-Expose-Headers.
@@ -775,8 +876,17 @@ module Touchque
     # QR). Return nil or false to go on, or a result ({status:, body:}) to answer instead;
     # anything else fails closed (503 unavailable), so nothing starts. A relay charges the
     # user's budget there, since status_poll? exempted that poll.
+    # +device_risk+: the page's Device risk identification as it came (touchque_request_id or
+    # X-Touchque-Device). A new attempt sends it as device_risk_request_id on the push and on the
+    # silent check; polls start nothing and send nothing. "" says the page should have carried one
+    # and did not (measured only); nil: the page has no tag. The push after a silent check that
+    # asked names the check's correlationId as its parent_correlation_id.
+    # +passkey_capable+: your page can run the passkey step ("passkey_required", e.g. @touchque/web
+    # with the relay mounted): when the risk check asks for a phishing-resistant approval and the
+    # user has a passkey, the step is the passkey instead of a push. Default false.
     def run(client, user, action, details: nil, reference_id: nil, ip: nil, user_agent: nil, token: nil, offline: false,
-            code: nil, code_type: nil, enroll: true, browser_proof: nil, silent_sign_in: false, context: nil, before_start: nil)
+            code: nil, code_type: nil, enroll: true, browser_proof: nil, silent_sign_in: false, context: nil, before_start: nil,
+            device_risk: nil, passkey_capable: false)
       return unauthenticated if user.to_s.empty?
 
       client ||= default_client
@@ -921,15 +1031,27 @@ module Touchque
 
         # Anything else (no or foreign token, enrollment finished, new attempt): start.
         proof = browser_proof.is_a?(String) && !browser_proof.empty? && browser_proof.length <= MAX_BROWSER_PROOF ? browser_proof : nil
+        device_risk_request_id = device_risk.is_a?(String) ? device_risk : nil
+        # The silent check's correlationId: the push that follows is the same sign-in.
+        parent_correlation_id = nil
         if proof && silent_on?(silent_sign_in)
-          silent = silent_approval(client, user, action, proof, ip, user_agent, silent_sign_in, context)
+          silent, parent_correlation_id = silent_approval(client, user, action, proof, ip, user_agent, silent_sign_in, context,
+                                                          device_risk_request_id)
           return { status: 200, approved: silent } if silent
         end
         issue.call(Steps.start(client, action, user, details: norm, reference_id: reference_id, ip: ip, user_agent: user_agent,
-                                                     enroll: enroll, browser_proof: proof, context: context))
+                                                     enroll: enroll, browser_proof: proof, context: context,
+                                                     device_risk_request_id: device_risk_request_id,
+                                                     parent_correlation_id: parent_correlation_id, passkey_capable: passkey_capable == true))
       rescue ConfigError => e
         Touchque.log :error, "[Touchque] #{e.message}"
         misconfigured
+      rescue RiskUnavailableError => e
+        # The risk check gave no verdict and the workspace refuses then: nothing reached the phone.
+        # Same answer as an outage, plus when to try again and the case code.
+        step = { "state" => "blocked", "reason" => "unavailable", "retryAfter" => e.retry_after }
+        step["caseCode"] = e.case_code if e.case_code
+        error(503, step, "unavailable", "Two-factor approval is temporarily unavailable.")
       rescue StandardError => e
         # Anything else (Touchque unreachable, an approval for another transaction, a bug)
         # fails closed with the contract's 503, never a bare 500.
@@ -953,23 +1075,25 @@ module Touchque
       nil
     end
 
-    # Fails closed: only an answer of exactly prompt: false approves.
-    def silent_approval(client, user, action, proof, ip, user_agent, option, context)
+    # Fails closed: only an answer of exactly prompt: false approves. Returns [approval,
+    # correlation_id]: when the check asks, the check's correlationId for the push that follows.
+    def silent_approval(client, user, action, proof, ip, user_agent, option, context, device_risk_request_id = nil)
       max_age = option.is_a?(Hash) ? (option[:max_age_seconds] || option["max_age_seconds"]) : nil
       res = client.risk.check(user, type: action, client_ip: ip, user_agent: user_agent, browser_proof: proof,
-                                    max_age_seconds: max_age, context: context)
-      return nil unless res["prompt"] == false
+                                    max_age_seconds: max_age, context: context, device_risk_request_id: device_risk_request_id)
+      return [nil, res["correlationId"].is_a?(String) ? res["correlationId"] : nil] unless res["prompt"] == false
 
-      {
+      approval = {
         "requestId" => "silent", "user" => user, "action" => action,
         "assurance" => { "phishingResistant" => false, "method" => "silent" },
         "confirmedVia" => "SILENT", "approvalProof" => nil,
         # Nothing was sent to the phone; why Touchque let this known browser in.
         "reasons" => res["reasons"]
       }
+      [approval, nil]
     rescue StandardError => e
       Touchque.log :warn, "[Touchque] silent sign-in check failed, asking the phone: #{e.class}: #{e.message}"
-      nil
+      [nil, nil]
     end
 
     def presence(value)
@@ -1274,10 +1398,24 @@ module Touchque
       # security_changes: {password:, mfa:, device:, email:, phone:} => Time / ISO 8601 /
       # epoch ms, when each last changed in your system. destination: {kind:, value:, known:}
       # where the action sends money (shown in full on the phone). locale: "tr" or "en".
+      #
+      # device_risk_request_id: the page's Device risk identification as it came (the tag's
+      # touchque_request_id field, the X-Touchque-Device header, deviceRisk.identify): sent
+      # whenever it is a String, cut to 64 characters; "" says the page should have carried one
+      # and did not (device_identification_missing, measured only). Leave it out (nil) on pages
+      # without the tag. parent_correlation_id: the sign-in this request belongs to, the
+      # "correlationId" of the risk.check (or the passkey sign-in step-up) that came before it for
+      # the same user, within 10 minutes; Touchque's risk engine then reads them as one sign-in
+      # (any other value is ignored). passkey_capable: true when your page can run a passkey
+      # ceremony for this request: when the risk check asks for a phishing-resistant approval and
+      # the user has a passkey, the request waits for the passkey ("requiresPasskey") instead of
+      # a push. The answer has "caseCode", "reasons" and "riskLevel" (low, medium, high,
+      # critical, unknown or unavailable). A 503 risk_unavailable raises RiskUnavailableError.
       def request(external_username, type: "LOGIN", reference_id: nil, client_ip: nil, user_agent: nil,
                   require_biometric: false, require_number_match: false, details: nil, browser_proof: nil,
                   context: nil, challenge_digits: nil, expires_in: nil, client_signals: nil,
-                  security_changes: nil, destination: nil, locale: nil, qr_pairing: nil, device_risk: nil, device_risk_request_id: nil, reply: nil)
+                  security_changes: nil, destination: nil, locale: nil, qr_pairing: nil, device_risk: nil, device_risk_request_id: nil, reply: nil,
+                  parent_correlation_id: nil, passkey_capable: false)
         body = { "externalUsername" => external_username, "type" => type || "LOGIN" }
         # An empty reference is no reference (the API answers null for it).
         body["referenceId"] = reference_id unless reference_id.to_s.empty?
@@ -1298,7 +1436,10 @@ module Touchque
         # device_risk: / device_risk_request_id: the Touchque Device Risk identification (from the
         # Device Risk SDK's tag or identify call); optional. Its signals only ever ask for more.
         body["deviceRisk"] = device_risk unless device_risk.to_s.empty?
-        body["deviceRiskRequestId"] = device_risk_request_id unless device_risk_request_id.to_s.empty?
+        request_id = RiskEvidence.request_id_of(device_risk_request_id)
+        body["deviceRiskRequestId"] = request_id unless request_id.nil?
+        body["parentCorrelationId"] = parent_correlation_id if parent_correlation_id.is_a?(String) && !parent_correlation_id.empty?
+        body["passkeyCapable"] = true if passkey_capable == true
         body["details"] = Util.stringify(details) if details && !details.empty?
         body["browserProof"] = browser_proof if browser_proof && !browser_proof.empty?
         body["context"] = Util.stringify(context) if context && !context.empty?
@@ -1317,7 +1458,8 @@ module Touchque
         end
       end
 
-      # Where a request is now: PENDING, CONFIRMED, REJECTED or EXPIRED.
+      # Where a request is now: PENDING, CONFIRMED, REJECTED or EXPIRED. The answer repeats the
+      # request's "riskLevel" (absent from older servers).
       def status(request_id)
         @http.get("/login/status/#{Util.seg(request_id)}")
       end
@@ -1450,8 +1592,24 @@ module Touchque
         @http.post("/webauthn/authenticate/primary/options", Util.compact({ "externalUsername" => external_username }))
       end
 
-      def primary_verify(attempt_id, response)
-        @http.post("/webauthn/authenticate/primary/verify", { "attemptId" => attempt_id, "response" => response })
+      # Passwordless sign-in step 2. "success" => true: "requestId" is a CONFIRMED request.
+      # "requiresStepUp" => true: start the usual login.request flow instead, with the answer's
+      # "correlationId" as its parent_correlation_id. Pass the end user's client_ip and
+      # user_agent, and what the page sent (device_risk_request_id, client_signals...), as you
+      # would to login.request. Both answers carry "riskLevel", "caseCode" and, for a step-up,
+      # "reasons"; "riskScore" is a capped sum of the risk flags' weights, not a probability. A
+      # 503 risk_unavailable raises RiskUnavailableError.
+      #
+      #   r = tq.webauthn.primary_verify(attempt_id, response, client_ip: request.remote_ip, user_agent: request.user_agent)
+      #   tq.login.request(r["externalUsername"], parent_correlation_id: r["correlationId"]) if r["requiresStepUp"]
+      def primary_verify(attempt_id, response, client_ip: nil, user_agent: nil, device_risk_request_id: nil, device_risk: nil,
+                         client_signals: nil, security_changes: nil, context: nil)
+        body = { "attemptId" => attempt_id, "response" => response }
+        body["clientIp"] = client_ip unless client_ip.to_s.empty?
+        body["userAgent"] = user_agent unless user_agent.to_s.empty?
+        body.merge!(RiskEvidence.body(device_risk_request_id: device_risk_request_id, device_risk: device_risk,
+                                      client_signals: client_signals, security_changes: security_changes, context: context))
+        @http.post("/webauthn/authenticate/primary/verify", body)
       end
 
       def list_credentials(external_username)
@@ -1470,6 +1628,9 @@ module Touchque
     class Offline
       ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
       DEVICE_CODE_LENGTH = 10
+      # Refusals in the API's error shape ({ code, reason }): the code is the result's "reason",
+      # and the API's reason ("action", "risk") its "detail".
+      REFUSAL_CODES = [ErrorCodes::PASSKEY_REQUIRED, ErrorCodes::PHONE_NOT_ATTESTED, ErrorCodes::BLOCKED].freeze
 
       def initialize(http)
         @http = http
@@ -1484,9 +1645,20 @@ module Touchque
       # The answer's "qrFormat" says which format "qr" is. +include_qr_terminal: true+ adds
       # "qrTerminal": the QR drawn with Unicode half blocks (lines separated by "\n"), ready to
       # print in a terminal (nil when it could not be drawn).
+      #
+      # The QR is a sign-in like a push: pass what the page sent (device_risk_request_id,
+      # client_signals, device_risk) and your security_changes and context as you would to
+      # login.request; the answer has "caseCode", "reasons" and "riskLevel". Refusals raise
+      # APIError: 403 passkey_required (reason "action" or "risk"), phone_not_attested or blocked
+      # (reason "action"), and 503 risk_unavailable (RiskUnavailableError).
+      # passkey_capable: true when your page can run a passkey ceremony for this sign-in: when the
+      # risk check asks for a phishing-resistant approval and the user has a passkey, Touchque then
+      # refuses the QR with 403 passkey_required (reason "risk") so the page runs the passkey;
+      # without it the QR keeps a number to match. Sent only when true.
       def challenge(external_username, type: "LOGIN", details: nil, client_ip: nil, user_agent: nil,
                     ttl_seconds: nil, include_qr_image: true, request_id: nil, require_number_match: false,
-                    qr_format: nil, include_qr_terminal: false)
+                    qr_format: nil, include_qr_terminal: false, device_risk_request_id: nil, device_risk: nil,
+                    client_signals: nil, security_changes: nil, context: nil, passkey_capable: false)
         body = { "externalUsername" => external_username, "type" => type }
         body["details"] = Util.stringify(details) unless details.nil?
         body["clientIp"] = client_ip unless client_ip.nil?
@@ -1497,21 +1669,38 @@ module Touchque
         body["requireNumberMatch"] = true if require_number_match
         body["qrFormat"] = qr_format unless qr_format.nil?
         body["includeQrTerminal"] = true if include_qr_terminal
+        body["passkeyCapable"] = true if passkey_capable == true
+        body.merge!(RiskEvidence.body(device_risk_request_id: device_risk_request_id, device_risk: device_risk,
+                                      client_signals: client_signals, security_changes: security_changes, context: context))
         @http.post("/offline/challenge", body)
       end
 
       # The 7-character code from the phone. Never raises for a wrong, expired or used code:
       # check "approved"; "reason" is invalid_code, locked, expired, used, unknown_challenge,
-      # request_rejected, too_many_failures or device_not_enrolled.
+      # request_rejected, too_many_failures, device_not_enrolled, passkey_required,
+      # phone_not_attested or blocked. For the last three, "detail" says what lay behind it when
+      # the API names it ("action": one of your Touchque Actions, "risk": the risk check) and
+      # "caseCode" is the refusal's case code. A 503 risk_unavailable raises RiskUnavailableError.
       def verify(challenge_id, code)
         not_approved_as_result { @http.post("/offline/verify", { "challengeId" => challenge_id, "code" => code }) }
       end
 
-      # The rolling time-based code. Refused for critical action types.
-      def verify_totp(external_username, code, type: "LOGIN", client_ip: nil, request_id: nil)
+      # The rolling time-based code. Refused for critical action types. Like challenge, it takes
+      # the end user's user_agent and the page's evidence (device_risk_request_id,
+      # client_signals...) and answers "caseCode", "reasons" and "riskLevel"; a refusal is
+      # { "approved" => false, "reason", "detail"? } as for verify. passkey_capable: true when your
+      # page can run a passkey ceremony: only then does a passkey the risk check asks for refuse the
+      # code (passkey_required, "detail" "risk"). Sent only when true.
+      def verify_totp(external_username, code, type: "LOGIN", client_ip: nil, request_id: nil, user_agent: nil,
+                      device_risk_request_id: nil, device_risk: nil, client_signals: nil, security_changes: nil, context: nil,
+                      passkey_capable: false)
         body = { "externalUsername" => external_username, "code" => code, "type" => type }
         body["clientIp"] = client_ip unless client_ip.nil?
+        body["userAgent"] = user_agent unless user_agent.to_s.empty?
         body["requestId"] = request_id unless request_id.nil?
+        body["passkeyCapable"] = true if passkey_capable == true
+        body.merge!(RiskEvidence.body(device_risk_request_id: device_risk_request_id, device_risk: device_risk,
+                                      client_signals: client_signals, security_changes: security_changes, context: context))
         not_approved_as_result { @http.post("/offline/totp/verify", body) }
       end
 
@@ -1671,7 +1860,20 @@ module Touchque
       rescue APIError => e
         raise if e.status >= 500
 
-        { "approved" => false, "reason" => e.reason || e.code || e.error, "attemptsLeft" => e.attempts_left }
+        # A refusal in the API's { code, reason } shape: the code is the reason, and the API's
+        # reason ("action", "risk") says what lay behind it.
+        code = REFUSAL_CODES.include?(e.code) ? e.code : nil
+        reason = e.reason.to_s.empty? ? nil : e.reason
+        out = { "approved" => false, "reason" => code || reason || e.code || e.error, "attemptsLeft" => e.attempts_left }
+        # POST /offline/totp/verify names what refused the code in "blockedBy".
+        blocked_by = e.data.is_a?(Hash) ? e.data["blockedBy"] : nil
+        if blocked_by.is_a?(String) && !blocked_by.empty?
+          out["detail"] = blocked_by
+        elsif code && reason && reason != code
+          out["detail"] = reason
+        end
+        out["caseCode"] = e.case_code if e.case_code
+        out
       end
     end
   end
@@ -1709,6 +1911,16 @@ module Touchque
     # Every answer of 400 and above carries X-Touchque-State (and X-Touchque-Reason when the
     # step has a reason).
     #
+    # The page's Device risk identification is forwarded by itself: params[:touchque_request_id]
+    # (the field the Device risk tag fills, in a form or a JSON body) first, then the
+    # X-Touchque-Device header (@touchque/web sends it), as it came, on a new attempt (the push
+    # and the silent check; polls send nothing). device_risk: false forwards nothing; a proc run
+    # in the controller, or a method name, is your own source. device_risk_required: true (this
+    # action's pages always carry the tag) sends a request without one as "" (measured only).
+    # passkey_capable: true when your page runs the passkey step (@touchque/web with the Rack
+    # relay mounted): when the risk check asks for a phishing-resistant approval and the user has
+    # a passkey, the step is the passkey instead of a push.
+    #
     # error_body: your own error shape for every answer of 400 and above (never a 202 step,
     # never an approval): a proc run in the controller, or a method name, given the refusal
     # ({ status:, code:, message:, touchque: }, with a copy of the step). What it encodes to
@@ -1729,14 +1941,18 @@ module Touchque
 
       module ClassMethods
         def require_touchque(action, user: nil, details: nil, reference_id: nil, context: nil, silent_sign_in: false, enroll: true,
-                             error_body: nil, **filter_options)
+                             error_body: nil, device_risk: nil, device_risk_required: false, passkey_capable: false, **filter_options)
           Touchque::Guard.assert_silent_sign_in!(silent_sign_in, "require_touchque")
           unless error_body.nil? || error_body.is_a?(Symbol) || error_body.respond_to?(:call)
             raise ArgumentError, "require_touchque: error_body must be a proc, a method name or respond to call."
           end
+          unless device_risk.nil? || device_risk == false || device_risk.is_a?(Symbol) || device_risk.respond_to?(:call)
+            raise ArgumentError, "require_touchque: device_risk must be false, a proc or a method name."
+          end
 
           options = { user: user, details: details, reference_id: reference_id, context: context, silent_sign_in: silent_sign_in,
-                      enroll: enroll, error_body: error_body }
+                      enroll: enroll, error_body: error_body, device_risk: device_risk, device_risk_required: device_risk_required == true,
+                      passkey_capable: passkey_capable == true }
           before_action(**filter_options) { touchque_guard!(action, options) }
         end
       end
@@ -1764,7 +1980,13 @@ module Touchque
                      ip: request.remote_ip, user_agent: request.user_agent, token: input[:token], offline: input[:offline],
                      code: input[:code], code_type: input[:code_type], enroll: options[:enroll],
                      browser_proof: Touchque::Guard.silent_on?(silent) ? header.call(Touchque::Guard::BROWSER_HEADER) : nil,
-                     silent_sign_in: silent, context: touchque_value(options[:context])
+                     silent_sign_in: silent, context: touchque_value(options[:context]),
+                     device_risk: Touchque::Guard.device_risk_input(
+                       options[:device_risk], options[:device_risk_required],
+                       -> { [Touchque::Guard.device_risk_field(params), input[:device_risk]] },
+                       call: ->(source) { source.is_a?(Proc) || source.is_a?(Symbol) ? touchque_value(source) : source.call(request) }
+                     ),
+                     passkey_capable: options[:passkey_capable]
                    )
                  end
         if result[:approved]
@@ -3048,6 +3270,236 @@ module Touchque
 
       def u(user_id)
         "/identity/users/#{Util.seg(user_id)}"
+      end
+    end
+  end
+end
+
+# ─────────────────────────────────────────────────────────────
+# From lib/touchque/resources/actions.rb — client.action_types (and Touchque Actions): action types: define/list, the category (6.1)
+# ─────────────────────────────────────────────────────────────
+
+# frozen_string_literal: true
+
+module Touchque
+  module Resources
+    # Action types (LOGIN, SEND_MONEY...): what a user is asked to approve. Define them
+    # from code at start-up instead of clicking them into the dashboard.
+    class ActionTypes
+      # The Second Thought questions an action type can ask (at most two).
+      SECOND_THOUGHT_QUESTIONS = %w[someone_guiding safe_account remote_access asked_for_code support_call
+                                    met_online promised_return know_recipient sim_in_hand].freeze
+
+      # The categories an action type can have: what kind of approval it is, so your
+      # statistics group the same way in every workspace. Touchque matches them
+      # case-insensitively and stores them lower-case.
+      CATEGORIES = %w[sign_in payment transfer account security data_access admin other].freeze
+
+      # The default of define's category: (left out: the category is not sent).
+      NOT_GIVEN = Object.new.freeze
+      private_constant :NOT_GIVEN
+
+      def initialize(http)
+        @http = http
+      end
+
+      # Creates the action type, or updates its name, description, critical flag,
+      # Second Thought questions ({questions: [...], locale: "tr" | "en"}; questions: []
+      # turns them off; nil keeps what the dashboard has) and category (one of
+      # CATEGORIES, a String or Symbol; nil clears it; left out keeps what the
+      # dashboard has; any other value is refused with 400 invalid_request, field
+      # "category"). Never re-enables a type an admin disabled.
+      def define(type, name: nil, description: nil, critical: nil, second_thought: nil, category: NOT_GIVEN)
+        body = { "type" => type, "name" => name || type }
+        body["description"] = description unless description.nil?
+        body["critical"] = critical unless critical.nil?
+        body["secondThought"] = Util.stringify(second_thought) unless second_thought.nil?
+        body["category"] = Util.stringify(category) unless category.equal?(NOT_GIVEN)
+        @http.post("/action-types", body)
+      end
+
+      # Every action type, each with its "category" (one of CATEGORIES, or nil).
+      def list
+        @http.get("/action-types")
+      end
+    end
+
+    # Touchque Actions: your own code at points of the approval pipeline (before the push
+    # is sent, the silent sign-in decision, after an approval, fraud reports, device and
+    # recovery events). Touchque runs it in a sandbox; this resource deploys, tests,
+    # replays and observes it.
+    #
+    #   tq.actions.deploy("night-alert", trigger: "approval.decided",
+    #                     template: { id: "alert", params: { channel: "slack", when: { countries: ["TR"] } } })
+    #
+    # Action code itself is JavaScript (exports.onExecute = async (event, api) => {...}),
+    # whatever language your server is written in.
+    class Actions
+      SLUG = /\A[a-z0-9][a-z0-9-]{1,62}\z/.freeze
+      TEMPLATE = /\A[a-z_]{1,64}\z/.freeze
+
+      attr_reader :secrets
+
+      def initialize(http)
+        @http = http
+        @secrets = ActionSecrets.new(http)
+      end
+
+      # Creates the Action or adds a version and makes it live (idempotent). A version
+      # asking for a loosening capability (skip_number_match, override_block,
+      # allow_silent) waits for an admin's phone approval: then "deployed" is false and
+      # "approval" => {"required" => true}.
+      def deploy(slug, trigger: nil, code: nil, template: nil, name: nil, secrets: nil, allowed_hosts: nil,
+                 capabilities: nil, on_failure: nil, order: nil, enabled: nil, activate: nil)
+        path = slug_path(slug)
+        raise ConfigError, "actions.deploy() needs code or template" if code.nil? && template.nil?
+
+        body = draft(trigger: trigger, code: code, template: template, secrets: secrets, allowed_hosts: allowed_hosts, capabilities: capabilities)
+        body["name"] = name unless name.nil?
+        body["onFailure"] = on_failure unless on_failure.nil?
+        body["order"] = order unless order.nil?
+        body["enabled"] = enabled unless enabled.nil?
+        body["activate"] = activate unless activate.nil?
+        @http.put(path, body)
+      end
+
+      def list
+        @http.get("/actions")["actions"] || []
+      end
+
+      # The Action, the active version's code and its versions.
+      def get(slug)
+        @http.get(slug_path(slug))
+      end
+
+      def version(slug, number)
+        @http.get("#{slug_path(slug)}/versions/#{Integer(number)}")
+      end
+
+      # Rename, turn on or off, reorder, change on_failure.
+      def update(slug, name: nil, enabled: nil, order: nil, on_failure: nil)
+        body = { "name" => name, "enabled" => enabled, "order" => order, "onFailure" => on_failure }.reject { |_, v| v.nil? }
+        res = @http.patch(slug_path(slug), body)
+        res["action"] || res
+      end
+
+      def delete(slug)
+        @http.delete(slug_path(slug))
+      end
+
+      # Back to +version+, or to the newest runnable version before the active one.
+      def rollback(slug, version: nil)
+        @http.post("#{slug_path(slug)}/rollback", version.nil? ? {} : { "version" => version })
+      end
+
+      # Runs a draft (or the deployed Action +slug+) once on a recorded event, your own
+      # event or the trigger's sample. Sends nothing.
+      def test(trigger: nil, code: nil, template: nil, slug: nil, secrets: nil, allowed_hosts: nil, capabilities: nil,
+               event_id: nil, event: nil, network: nil)
+        body = draft(trigger: trigger, code: code, template: template, slug: slug, secrets: secrets, allowed_hosts: allowed_hosts, capabilities: capabilities)
+        body["eventId"] = event_id unless event_id.nil?
+        body["event"] = Util.stringify(event) unless event.nil?
+        body["network"] = network unless network.nil?
+        @http.post("/actions/test", body)
+      end
+
+      # Replays a draft against recent real decisions: how many it would have changed
+      # ("changed", "transitions" such as "push→number_match" => 12), notifications,
+      # errors and timing. +replaces+: the deployed Action it would replace.
+      def dry_run(trigger: nil, code: nil, template: nil, slug: nil, secrets: nil, allowed_hosts: nil, capabilities: nil,
+                  replaces: nil, on_failure: nil, limit: nil, since: nil)
+        body = draft(trigger: trigger, code: code, template: template, slug: slug, secrets: secrets, allowed_hosts: allowed_hosts, capabilities: capabilities)
+        body["replaces"] = replaces unless replaces.nil?
+        body["onFailure"] = on_failure unless on_failure.nil?
+        body["limit"] = limit unless limit.nil?
+        body["since"] = since.respond_to?(:iso8601) ? since.iso8601 : since unless since.nil?
+        @http.post("/actions/dry-run", body)
+      end
+
+      # Recorded events (newest first, kept 30 days); use an id with test(event_id:).
+      def events(trigger: nil, limit: nil)
+        @http.get("/actions/events", { "trigger" => trigger, "limit" => limit })["events"] || []
+      end
+
+      # Live runs: decision, notifications, console output, errors.
+      def logs(slug, limit: nil, before: nil)
+        before = before.iso8601 if before.respond_to?(:iso8601)
+        @http.get("#{slug_path(slug)}/logs", { "limit" => limit, "before" => before })["logs"] || []
+      end
+
+      # +window+: 1h, 24h (default), 7d or 30d.
+      def metrics(slug, window: nil)
+        @http.get("#{slug_path(slug)}/metrics", { "window" => window })
+      end
+
+      # Every trigger with its decisions, capabilities, notification types and a sample event.
+      def triggers
+        @http.get("/actions/triggers")
+      end
+
+      def templates
+        @http.get("/actions/templates")["templates"] || []
+      end
+
+      # A template as plain code (to read, or to start a code Action from).
+      def render_template(id, trigger, params = {})
+        raise ConfigError, "Unknown template id" unless id.to_s.match?(TEMPLATE)
+
+        @http.post("/actions/templates/#{id}/render", { "trigger" => trigger, "params" => Util.stringify(params || {}) })
+      end
+
+      private
+
+      def slug_path(slug)
+        raise ConfigError, "An Action slug is 2-63 lowercase letters, digits or - (e.g. \"night-alert\")" unless slug.to_s.match?(SLUG)
+
+        "/actions/#{slug}"
+      end
+
+      def draft(trigger: nil, code: nil, template: nil, slug: nil, secrets: nil, allowed_hosts: nil, capabilities: nil)
+        body = {}
+        body["trigger"] = trigger unless trigger.nil?
+        body["slug"] = slug unless slug.nil?
+        body["code"] = code unless code.nil?
+        body["template"] = Util.stringify(template) unless template.nil?
+        body["secrets"] = secrets unless secrets.nil?
+        body["allowedHosts"] = allowed_hosts unless allowed_hosts.nil?
+        body["capabilities"] = capabilities unless capabilities.nil?
+        body
+      end
+    end
+
+    # Secrets your Actions read (event.secrets.NAME) or notify with. A value is encrypted
+    # and never readable again through the API.
+    class ActionSecrets
+      NAME = /\A[A-Z][A-Z0-9_]{0,63}\z/.freeze
+
+      def initialize(http)
+        @http = http
+      end
+
+      def set(name, value)
+        path = path(name)
+        raise ConfigError, "A secret value is a non-empty string" if value.to_s.empty?
+
+        @http.put(path, { "value" => value })
+      end
+
+      # Names only.
+      def list
+        @http.get("/actions/secrets")["secrets"] || []
+      end
+
+      def delete(name)
+        @http.delete(path(name))
+      end
+
+      private
+
+      def path(name)
+        raise ConfigError, "A secret name is capital letters, digits or _ (e.g. SLACK_WEBHOOK_URL)" unless name.to_s.match?(NAME)
+
+        "/actions/secrets/#{name}"
       end
     end
   end

@@ -19,6 +19,8 @@ from .exceptions import (
     TouchqueFeatureNotInPlanException,
     TouchqueFeatureReadOnlyException,
     TouchqueFeatureOffException,
+    TouchqueRiskUnavailableException,
+    TouchqueErrorCodes,
     TouchqueNetworkException,
     TouchqueTimeoutException,
     TouchqueRejectedException,
@@ -39,7 +41,7 @@ from .safe_guard import (
 )
 from .guard import (
     run_guard, is_status_poll, guard_input_from_headers, guard_response, guard_response_body, guard_response_headers,
-    silent_input_from_headers, BeforeStart, ErrorBody, BROWSER_HEADER,
+    silent_input_from_headers, BeforeStart, ErrorBody, BROWSER_HEADER, DEVICE_HEADER, DEVICE_RISK_FIELD, DeviceRiskSource,
 )
 from .resources.risk import parse_risk_check
 from .resources.auth import SetupContext, SetupDevice, SetupLocation, parse_setup_context
@@ -48,7 +50,7 @@ from .resources.recovery import is_recovery_open
 from .resources.mobile import is_mobile_push_expired, mobile_push_from_webhook
 from .resources.assist import is_assist_check_passed
 from .resources.qr_pairings import QR_PAIRING_REFUSAL_REASONS, qr_pairing_uri
-from .resources.action_types import SECOND_THOUGHT_QUESTIONS
+from .resources.action_types import ACTION_TYPE_CATEGORIES, SECOND_THOUGHT_QUESTIONS, ActionType
 from .relay import RelayHandler, RelayResponse, RELAY_ROUTES
 from .rate_limiter import FixedWindowLimiter
 from .agent import TouchqueAgent, generate_agent_key, jwk_thumbprint
@@ -81,6 +83,8 @@ __all__ = [
     'TouchqueFeatureNotInPlanException',
     'TouchqueFeatureReadOnlyException',
     'TouchqueFeatureOffException',
+    'TouchqueRiskUnavailableException',
+    'TouchqueErrorCodes',
     'TouchqueNetworkException',
     'TouchqueTimeoutException',
     'TouchqueRejectedException',
@@ -114,6 +118,9 @@ __all__ = [
     'ErrorBody',
     'silent_input_from_headers',
     'BROWSER_HEADER',
+    'DEVICE_HEADER',
+    'DEVICE_RISK_FIELD',
+    'DeviceRiskSource',
     'parse_risk_check',
     'SetupContext',
     'SetupLocation',
@@ -127,6 +134,8 @@ __all__ = [
     'QR_PAIRING_REFUSAL_REASONS',
     'qr_pairing_uri',
     'SECOND_THOUGHT_QUESTIONS',
+    'ACTION_TYPE_CATEGORIES',
+    'ActionType',
     'RelayHandler',
     'RelayResponse',
     'RELAY_ROUTES',
@@ -315,7 +324,9 @@ class Touchque:
 
     def start(self, action: str, user: str, details: Optional[LoginDetails] = None,
               reference_id: Optional[str] = None, ip: Optional[str] = None,
-              user_agent: Optional[str] = None, browser_proof: Optional[str] = None) -> Dict[str, Any]:
+              user_agent: Optional[str] = None, browser_proof: Optional[str] = None,
+              device_risk_request_id: Optional[str] = None, parent_correlation_id: Optional[str] = None,
+              passkey_capable: bool = False) -> Dict[str, Any]:
         """Starts an approval and returns immediately — show the step in your
         UI. ``waiting`` + ``number``: show the number, the user picks it on
         the phone. ``enroll``: show ``enroll['qrCodeDataUrl']`` so the user
@@ -323,9 +334,13 @@ class Touchque:
         sent with the push and with each first-time QR request, a reset too
         (the phone shows where the QR was asked for). ``browser_proof``: the browser's
         ``X-Touchque-Browser`` proof, so the approval makes the browser known
-        (silent sign-ins, see ``risk.check``)."""
+        (silent sign-ins, see ``risk.check``). ``device_risk_request_id`` (the
+        page's Device risk identification as it came), ``parent_correlation_id``
+        (the silent check this push follows) and ``passkey_capable``: as
+        ``login.request`` takes them."""
         return _start(self, action, user, details=details, reference_id=reference_id, ip=ip, user_agent=user_agent,
-                      browser_proof=browser_proof)
+                      browser_proof=browser_proof, device_risk_request_id=device_risk_request_id,
+                      parent_correlation_id=parent_correlation_id, passkey_capable=passkey_capable)
 
     def check(self, request_id: str) -> Dict[str, Any]:
         """Where a started approval is now: waiting, approved, rejected, expired…"""
@@ -453,15 +468,28 @@ def _why(res: Dict[str, Any]) -> Dict[str, Any]:
 def start(client: 'Touchque', action: str, user: str, details: Optional[LoginDetails] = None,
           reference_id: Optional[str] = None, ip: Optional[str] = None, user_agent: Optional[str] = None,
           enroll: bool = True, browser_proof: Optional[str] = None,
-          context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Starts an approval for `action` — never waits.
+          context: Optional[Dict[str, Any]] = None, device_risk_request_id: Optional[str] = None,
+          parent_correlation_id: Optional[str] = None, passkey_capable: bool = False) -> Dict[str, Any]:
+    """Starts an approval for `action` — never waits. Raises
+    ``TouchqueRiskUnavailableException`` (retryable, ``retry_after``,
+    ``case_code``) when the risk check gave no verdict and the workspace
+    refuses then; the guards answer it as 503 ``unavailable`` with
+    ``retryAfter``.
 
     ``enroll=False``: a user with no phone linked gets
     ``{'state': 'enroll', 'reason': 'enrollment_off'}`` instead of a first-time QR.
 
     ``browser_proof`` (silent sign-ins): the browser's device-bound key proof
     (``X-Touchque-Browser``), passed through untouched. Once the user
-    approves, Touchque knows this browser."""
+    approves, Touchque knows this browser.
+
+    ``device_risk_request_id``: the page's Device risk identification, as it
+    came (``touchque_request_id`` or ``X-Touchque-Device``): sent whenever it is
+    a string (``''`` says the page should have carried one and did not), cut to
+    64 characters. ``parent_correlation_id``: the silent check (or passkey
+    step-up) this push follows: its ``correlationId``. ``passkey_capable``:
+    your page can run the passkey step (``state: 'passkey_required'``) for this
+    request."""
     if not user:
         raise TouchqueConfigException('start() needs the user id')
     norm = normalize_details(details)
@@ -469,6 +497,8 @@ def start(client: 'Touchque', action: str, user: str, details: Optional[LoginDet
         res = client.login.request(
             user, type=action, reference_id=reference_id, client_ip=ip, user_agent=user_agent,
             details=norm or None, browser_proof=browser_proof, context=context,
+            device_risk_request_id=device_risk_request_id, parent_correlation_id=parent_correlation_id,
+            passkey_capable=passkey_capable is True,
         )
         canary = res.get('canary')
         canary = {'url': canary['url']} if isinstance(canary, dict) and isinstance(canary.get('url'), str) else None
@@ -795,7 +825,6 @@ def verify_approval_proof(
 
 import logging
 import time
-from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Union
 
 # Label -> value, or an ordered list of {'label': ..., 'value': ...}.
@@ -803,6 +832,7 @@ LoginDetails = Union[Dict[str, Union[str, int, float]], List[Dict[str, Any]]]
 from urllib.parse import quote
 from ..http_client import HttpClient
 from ..exceptions import TouchqueTimeoutException, TouchqueRejectedException, TouchquePasskeyRequiredError, TouchqueConfigException
+from .risk_evidence import device_risk_request_id_of, security_changes_body as _security_changes_body
 
 logger = logging.getLogger('touchque')
 
@@ -810,24 +840,11 @@ SECURITY_CHANGE_KINDS = ('password', 'mfa', 'device', 'email', 'phone')
 DESTINATION_KINDS = ('iban', 'account', 'wallet', 'address', 'payee')
 
 
-def _security_changes_body(changes: Dict[str, Any]) -> Dict[str, Any]:
-    """datetimes go out as ISO 8601 (a naive one is taken as UTC); strings and epoch milliseconds as given."""
-    out: Dict[str, Any] = {}
-    for kind, at in changes.items():
-        if at is None:
-            continue
-        if isinstance(at, datetime):
-            out[kind] = (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).isoformat()
-        else:
-            out[kind] = at
-    return out
-
-
 class Login:
     def __init__(self, http: HttpClient):
         self._http = http
 
-    def request(self, external_username: str, type: str = 'LOGIN', reference_id: Optional[str] = None, client_ip: Optional[str] = None, user_agent: Optional[str] = None, require_biometric: bool = False, require_number_match: bool = False, details: Optional[LoginDetails] = None, browser_proof: Optional[str] = None, context: Optional[Dict[str, Any]] = None, challenge_digits: Optional[int] = None, expires_in: Optional[int] = None, client_signals: Optional[str] = None, security_changes: Optional[Dict[str, Any]] = None, destination: Optional[Dict[str, Any]] = None, locale: Optional[str] = None, qr_pairing: Optional[str] = None, device_risk: Optional[str] = None, device_risk_request_id: Optional[str] = None, reply: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def request(self, external_username: str, type: str = 'LOGIN', reference_id: Optional[str] = None, client_ip: Optional[str] = None, user_agent: Optional[str] = None, require_biometric: bool = False, require_number_match: bool = False, details: Optional[LoginDetails] = None, browser_proof: Optional[str] = None, context: Optional[Dict[str, Any]] = None, challenge_digits: Optional[int] = None, expires_in: Optional[int] = None, client_signals: Optional[str] = None, security_changes: Optional[Dict[str, Any]] = None, destination: Optional[Dict[str, Any]] = None, locale: Optional[str] = None, qr_pairing: Optional[str] = None, device_risk: Optional[str] = None, device_risk_request_id: Optional[str] = None, reply: Optional[Dict[str, Any]] = None, parent_correlation_id: Optional[str] = None, passkey_capable: bool = False) -> Dict[str, Any]:
         """
         Request a 2FA login/approval from the user's mobile device.
 
@@ -863,12 +880,35 @@ class Login:
         asked, once, with number matching, for the user it scanned for.
 
         ``device_risk_request_id``: the Touchque Device Risk identification (from
-        the Device Risk SDK's tag or identify call); optional, for this account
-        only. Or ``device_risk``: the Touchque Device Risk report (from the
-        Device Risk SDK's tag or collect call), passed through untouched;
-        optional. Used only when your workspace turned Device risk on: its
-        signals only ever ask for more, and a device your admin marked "step up
-        always" asks at once.
+        the Device Risk SDK's tag: its ``touchque_request_id`` form field or the
+        ``X-Touchque-Device`` header, or its identify call), for this account only.
+        Or ``device_risk``: the Touchque Device Risk report (from the Device Risk
+        SDK's tag or collect call), passed through untouched; optional. Used only
+        when your workspace turned Device risk on: its signals only ever ask for
+        more, and a device your admin marked "step up always" asks at once. Pass
+        the identification as it came: it is sent whenever it is a string, cut to
+        64 characters, and ``''`` says the page should have carried one and did
+        not (``device_identification_missing``, measured only). Leave it out
+        (``None``) on pages without the tag.
+
+        ``parent_correlation_id``: the sign-in this request belongs to, the
+        ``correlationId`` of the ``risk.check`` (or the passkey sign-in step-up)
+        that came before it for the same user, within 10 minutes. Touchque's risk
+        engine then reads them as one sign-in; any other value is ignored.
+
+        ``passkey_capable=True``: your page can run a passkey ceremony for this
+        request (``@touchque/web`` ``passkeys.approveLogin``). When Touchque's risk
+        check asks for a phishing-resistant approval and the user has a passkey,
+        the request then waits for the passkey (``requiresPasskey``) instead of a
+        push. Sent only when True.
+
+        The answer has ``caseCode``, ``reasons`` and ``riskLevel``: how risky
+        Touchque's risk engine found the request, in one word (``low``,
+        ``medium``, ``high``, ``critical``, ``unknown`` or ``unavailable``; absent
+        from older servers). A 503 ``risk_unavailable`` (the risk check could not
+        answer and your workspace refuses then) raises
+        ``TouchqueRiskUnavailableException``: retryable after ``retry_after``
+        seconds.
 
         ``client_signals``: the end user's page check from ``@touchque/web``
         (``startClientSignals().encode()``), passed through untouched. A browser
@@ -922,8 +962,13 @@ class Login:
             payload['clientSignals'] = client_signals
         if device_risk:
             payload['deviceRisk'] = device_risk
-        if device_risk_request_id:
-            payload['deviceRiskRequestId'] = device_risk_request_id
+        request_id = device_risk_request_id_of(device_risk_request_id)
+        if request_id is not None:
+            payload['deviceRiskRequestId'] = request_id
+        if isinstance(parent_correlation_id, str) and parent_correlation_id:
+            payload['parentCorrelationId'] = parent_correlation_id
+        if passkey_capable is True:
+            payload['passkeyCapable'] = True
         if details:
             payload['details'] = details
         if browser_proof:
@@ -940,7 +985,8 @@ class Login:
         return self._http.post('/login/request', payload)
 
     def status(self, request_id: str) -> Dict[str, Any]:
-        """Check the current status of a login request."""
+        """Check the current status of a login request. The answer repeats the
+        request's ``riskLevel`` (absent from older servers)."""
         return self._http.get(f"/login/status/{quote(request_id, safe='')}")
 
     def wait_for_approval(self, request_id: str, timeout_ms: int = 30000, poll_interval_ms: int = 400) -> Dict[str, Any]:
@@ -987,7 +1033,7 @@ class Login:
 
             time.sleep(poll_interval_ms / 1000)
 
-    def verify(self, external_username: str, type: str = 'LOGIN', reference_id: Optional[str] = None, client_ip: Optional[str] = None, user_agent: Optional[str] = None, require_biometric: bool = False, require_number_match: bool = False, timeout_ms: int = 30000, details: Optional[LoginDetails] = None, browser_proof: Optional[str] = None, on_challenge: Optional[Callable[[Dict[str, Any]], Any]] = None, context: Optional[Dict[str, Any]] = None, challenge_digits: Optional[int] = None, security_changes: Optional[Dict[str, Any]] = None, destination: Optional[Dict[str, Any]] = None, locale: Optional[str] = None) -> Dict[str, Any]:
+    def verify(self, external_username: str, type: str = 'LOGIN', reference_id: Optional[str] = None, client_ip: Optional[str] = None, user_agent: Optional[str] = None, require_biometric: bool = False, require_number_match: bool = False, timeout_ms: int = 30000, details: Optional[LoginDetails] = None, browser_proof: Optional[str] = None, on_challenge: Optional[Callable[[Dict[str, Any]], Any]] = None, context: Optional[Dict[str, Any]] = None, challenge_digits: Optional[int] = None, security_changes: Optional[Dict[str, Any]] = None, destination: Optional[Dict[str, Any]] = None, locale: Optional[str] = None, device_risk_request_id: Optional[str] = None, parent_correlation_id: Optional[str] = None, passkey_capable: bool = False) -> Dict[str, Any]:
         """Request a login and wait (poll) until the user approves or rejects it.
 
         With number matching (your ``require_number_match``, a workspace policy
@@ -1005,8 +1051,11 @@ class Login:
         Raises ``TouchquePasskeyRequiredError`` when a passkey must approve it:
         a phishing-resistant policy (``reason='policy'``, no push sent), or the
         user tapped Approve during a call (``reason='step_up'``, Vishing Shield):
-        finish it in the browser with ``@touchque/web``."""
-        request_result = self.request(external_username, type, reference_id, client_ip, user_agent, require_biometric, require_number_match, details, browser_proof, context, challenge_digits, security_changes=security_changes, destination=destination, locale=locale)
+        finish it in the browser with ``@touchque/web``.
+
+        ``device_risk_request_id``, ``parent_correlation_id`` and
+        ``passkey_capable`` go to ``request()`` as they are (see there)."""
+        request_result = self.request(external_username, type, reference_id, client_ip, user_agent, require_biometric, require_number_match, details, browser_proof, context, challenge_digits, security_changes=security_changes, destination=destination, locale=locale, device_risk_request_id=device_risk_request_id, parent_correlation_id=parent_correlation_id, passkey_capable=passkey_capable)
         request_id = request_result['requestId']
         if request_result.get('requiresPasskey'):
             raise TouchquePasskeyRequiredError(request_id)
@@ -1106,9 +1155,14 @@ from typing import Any, Dict, List, Optional, Union
 
 from ..http_client import HttpClient
 from ..exceptions import TouchqueAPIException
+from .risk_evidence import risk_evidence_body
 
 _CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 _DEVICE_CODE_LENGTH = 10
+# Refusals in the API's error shape ({code, reason?, blockedBy?}): the code is the result's ``reason``,
+# and the API's ``blockedBy`` ('action', 'risk', 'geo_policy'...) its ``detail``; without ``blockedBy``,
+# an API ``reason`` other than the code ('action', 'risk') is the ``detail``.
+_REFUSAL_CODES = ('passkey_required', 'phone_not_attested', 'blocked')
 # a-z to A-Z (ASCII only); spaces, tabs, line breaks and dashes dropped.
 _DEVICE_CODE_TABLE = str.maketrans('abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', ' \t\n\r\f\v-')
 
@@ -1145,12 +1199,27 @@ class Offline:
         require_number_match: bool = False,
         qr_format: Optional[str] = None,
         include_qr_terminal: bool = False,
+        device_risk_request_id: Optional[str] = None,
+        device_risk: Optional[str] = None,
+        client_signals: Optional[str] = None,
+        security_changes: Optional[Dict[str, Any]] = None,
+        context: Optional[Dict[str, Any]] = None,
+        passkey_capable: bool = False,
     ) -> Dict[str, Any]:
         """Issues an offline QR challenge. Returns
         ``{challengeId, qr, qrFormat, qrDataUrl, expiresAt, expiresInSeconds, totpAvailable}``
         (+ ``challengeCode`` when number matching applies: print it under the QR; the
         phone offers it among two decoys and the user taps the match).
         ``details`` is REQUIRED for critical action types.
+
+        The QR is a sign-in like a push: pass what the page sent
+        (``device_risk_request_id``, ``client_signals``, ``device_risk``) and your
+        ``security_changes`` and ``context`` as you would to ``login.request``; the
+        answer has ``caseCode``, ``reasons`` and ``riskLevel``. Refusals raise
+        ``TouchqueAPIException``: 403 ``passkey_required`` (``reason`` ``'action'``
+        or ``'risk'``), ``phone_not_attested`` or ``blocked`` (``reason``
+        ``'action'``), and 503 ``risk_unavailable``
+        (``TouchqueRiskUnavailableException``).
 
         ``request_id`` is the push this QR is a fallback for: once the phone REJECTS it the QR
         is dead (no new QR is issued, a code for the old one is refused with ``request_rejected``),
@@ -1163,6 +1232,11 @@ class Offline:
         (``TQ2.``); the answer's ``qrFormat`` says which format ``qr`` is.
         ``include_qr_terminal=True`` adds ``qrTerminal``: the QR drawn with Unicode half blocks
         (lines separated by ``\\n``), ready to print in a terminal (``None`` when it could not be drawn).
+
+        ``passkey_capable=True``: your page can run a passkey ceremony for this sign-in. When the
+        risk check asks for a phishing-resistant approval and the user has a passkey, Touchque then
+        refuses the QR with 403 ``passkey_required`` (``reason`` ``'risk'``) so the page runs the
+        passkey instead; without it the QR keeps a number to match. Sent only when ``True``.
         """
         body: Dict[str, Any] = {'externalUsername': external_username, 'type': type}
         if details is not None:
@@ -1183,28 +1257,57 @@ class Offline:
             body['qrFormat'] = qr_format
         if include_qr_terminal:
             body['includeQrTerminal'] = True
+        if passkey_capable is True:
+            body['passkeyCapable'] = True
+        body.update(risk_evidence_body(device_risk_request_id, device_risk, client_signals, security_changes, context))
         return self._http.post('/offline/challenge', body)
 
     def verify(self, challenge_id: str, code: str) -> Dict[str, Any]:
         """Verifies the 7-character code shown on the phone. Never raises for
         a wrong/expired/used code — check ``approved``; ``reason`` is one of
         ``invalid_code | locked | expired | used | unknown_challenge |
-        request_rejected | too_many_failures | device_not_enrolled``.
+        request_rejected | too_many_failures | device_not_enrolled |
+        passkey_required | phone_not_attested | blocked``. For the last three,
+        ``detail`` says what lay behind it when the API names it (``'action'``:
+        one of your Touchque Actions, ``'risk'``: the risk check) and
+        ``caseCode`` is the refusal's case code. A 503 ``risk_unavailable``
+        raises ``TouchqueRiskUnavailableException``.
         """
         return self._not_approved_as_result(
             lambda: self._http.post('/offline/verify', {'challengeId': challenge_id, 'code': code})
         )
 
     def verify_totp(self, external_username: str, code: str, type: str = 'LOGIN',
-                     client_ip: Optional[str] = None, request_id: Optional[str] = None) -> Dict[str, Any]:
+                     client_ip: Optional[str] = None, request_id: Optional[str] = None,
+                     user_agent: Optional[str] = None, device_risk_request_id: Optional[str] = None,
+                     device_risk: Optional[str] = None, client_signals: Optional[str] = None,
+                     security_changes: Optional[Dict[str, Any]] = None,
+                     context: Optional[Dict[str, Any]] = None, passkey_capable: bool = False) -> Dict[str, Any]:
         """Verifies the rolling time-based code (no QR scan needed). Refused
         for critical action types. ``request_id``: the push this sign-in belongs
-        to — a code is refused (``request_rejected``) once the phone rejected it."""
+        to — a code is refused (``request_rejected``) once the phone rejected it.
+
+        Like ``challenge()``, it takes the end user's ``user_agent`` and the
+        page's evidence (``device_risk_request_id``, ``client_signals`` ...) and
+        answers ``caseCode``, ``reasons`` and ``riskLevel``. A refusal is
+        ``{'approved': False, 'reason', 'detail'?}`` (``passkey_required`` with
+        ``detail`` ``'action'`` or ``'risk'``, ``phone_not_attested``,
+        ``blocked``); a 503 ``risk_unavailable`` raises
+        ``TouchqueRiskUnavailableException``.
+
+        ``passkey_capable=True``: your page can run a passkey ceremony for this
+        sign-in; only then does a passkey the risk check asks for refuse the code
+        (``passkey_required``, ``detail`` ``'risk'``). Sent only when ``True``."""
         body: Dict[str, Any] = {'externalUsername': external_username, 'code': code, 'type': type}
         if client_ip is not None:
             body['clientIp'] = client_ip
+        if user_agent:
+            body['userAgent'] = user_agent
         if request_id is not None:
             body['requestId'] = request_id
+        if passkey_capable is True:
+            body['passkeyCapable'] = True
+        body.update(risk_evidence_body(device_risk_request_id, device_risk, client_signals, security_changes, context))
         return self._not_approved_as_result(lambda: self._http.post('/offline/totp/verify', body))
 
     def totp_verifiers(self, external_usernames: List[str], scope: Dict[str, str],
@@ -1377,11 +1480,24 @@ class Offline:
             return call()
         except TouchqueAPIException as err:
             if err.status is not None and err.status < 500:
-                return {
+                # A refusal in the API's {code, reason} shape: the code is the reason, and the
+                # API's reason ('action', 'risk') says what lay behind it.
+                code = err.code if err.code in _REFUSAL_CODES else None
+                reason = err.reason if isinstance(err.reason, str) and err.reason else None
+                out = {
                     'approved': False,
-                    'reason': err.reason or err.code or (err.data or {}).get('error'),
+                    'reason': code or reason or err.code or (err.data or {}).get('error'),
                     'attemptsLeft': err.attempts_left,
                 }
+                # POST /offline/totp/verify names what refused the code in blockedBy.
+                blocked_by = err.data.get('blockedBy') if isinstance(err.data, dict) else None
+                if isinstance(blocked_by, str) and blocked_by:
+                    out['detail'] = blocked_by
+                elif code and reason and reason != code:
+                    out['detail'] = reason
+                if err.case_code:
+                    out['caseCode'] = err.case_code
+                return out
             raise
 
 # ─────────────────────────────────────────────────────────────
@@ -1435,7 +1551,8 @@ from .exceptions import (
     TouchqueAPIException, TouchquePasskeyRequiredError, TouchqueRejectedException, TouchqueTimeoutException,
 )
 from .guard import (
-    SilentSignIn, guard_input_from_headers, guard_response_headers, is_status_poll, run_guard, silent_input_from_headers,
+    DEVICE_HEADER, DeviceRiskSource, SilentSignIn, device_risk_field, device_risk_input, guard_input_from_headers,
+    guard_response_headers, is_status_poll, run_guard, silent_input_from_headers,
 )
 from .rate_limiter import FixedWindowLimiter
 
@@ -1531,6 +1648,17 @@ class RelayHandler:
     must have passed your password step. ``{'max_age_seconds': n}`` sets your
     own limit on how long ago the last phone approval in that browser may be.
 
+    ``device_risk``: the page's Device risk identification, forwarded by POST
+    /login (the push and the silent check) and POST /passkey/authenticate/verify.
+    Default: the JSON body's ``touchque_request_id``, then the
+    ``X-Touchque-Device`` header (``@touchque/web`` sends it). ``False``
+    forwards nothing; a callable (given the request, sync or async on FastAPI)
+    is your own source. The offline routes need none: Touchque links the
+    push's. ``device_risk_required=True``: your sign-in pages always carry the
+    Device risk tag, so a request without the identification is sent as ``''``
+    (``device_identification_missing``, measured only). POST /login also says
+    ``passkeyCapable``: the relay's /passkey/login routes run the passkey step.
+
     ``on_authenticated(request, response, info)``: called right before the
     relay sends its own success response for POST /login (once approved),
     /offline/verify, /offline/totp, /passkey/authenticate/verify and
@@ -1553,6 +1681,8 @@ class RelayHandler:
         get_details: Optional[Callable[[Any], Any]] = None,
         on_authenticated: Optional[Callable[[Any, Any, Dict[str, Any]], Any]] = None,
         silent_sign_in: SilentSignIn = False,
+        device_risk: DeviceRiskSource = None,
+        device_risk_required: bool = False,
     ):
         global _warned_pre_auth
         if get_user_id is None:
@@ -1564,6 +1694,8 @@ class RelayHandler:
         self.get_details = get_details
         self.on_authenticated = on_authenticated
         self.silent_sign_in = silent_sign_in
+        self.device_risk = device_risk
+        self.device_risk_required = device_risk_required is True
         if rate_limit is False:
             self.limiter = None  # type: Optional[FixedWindowLimiter]
         else:
@@ -1665,7 +1797,10 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from flask import Blueprint, abort, current_app, g, json, jsonify, request
 
 from ..client import Touchque
-from ..guard import ErrorBody, SilentSignIn, guard_input_from_headers, run_guard, silent_input_from_headers
+from ..guard import (
+    DeviceRiskSource, ErrorBody, SilentSignIn, device_risk_field, device_risk_input, guard_input_from_headers, run_guard,
+    silent_input_from_headers,
+)
 from ..guard import guard_response as _guard_response
 from ..relay import RELAY_ROUTES, RelayHandler
 from ..steps import LoginDetails
@@ -1702,6 +1837,9 @@ def require_touchque(
     silent_sign_in: SilentSignIn = False,
     context: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
     error_body: Optional[ErrorBody] = None,
+    device_risk: DeviceRiskSource = None,
+    device_risk_required: bool = False,
+    passkey_capable: bool = False,
 ) -> Callable:
     """
     ``client``: default ``get_default_client()``, built from ``TQ_API_KEY`` /
@@ -1727,6 +1865,21 @@ def require_touchque(
     ``context``: for your Touchque Actions only (``event.context``), e.g.
     ``context=lambda: {'roles': g.user.roles}``. Never shown on the phone.
 
+    ``device_risk``: the page's Device risk identification. Default: the
+    ``touchque_request_id`` field of ``request.form`` (the tag fills it in
+    forms), then of a JSON body, then the ``X-Touchque-Device`` header
+    (``@touchque/web`` sends it), forwarded as it came on a new attempt (the
+    push and the silent check). ``False`` forwards nothing; a callable
+    (given ``flask.request``) is your own source.
+    ``device_risk_required=True``: this route's pages always carry the Device
+    risk tag, so a request without the identification is sent as ``''``
+    (``device_identification_missing``, measured only).
+
+    ``passkey_capable=True``: your page runs the passkey step (``@touchque/web``
+    with the relay Blueprint mounted): when Touchque's risk check asks for a
+    phishing-resistant approval and the user has a passkey, the step is the
+    passkey instead of a push. Default ``False``.
+
     ``error_body``: your app's own error shape for the refusals (401, 403,
     408, 423, 429, 500, 503), e.g.
     ``error_body=lambda r: {'message': r['message'], 'code': r['code']}``.
@@ -1745,13 +1898,20 @@ def require_touchque(
         @functools.wraps(view)
         def wrapped(*args: Any, **kwargs: Any) -> Any:
             uid = user_of()
+            headers_in = guard_input_from_headers(lambda name: request.headers.get(name))
+            headers_in['device_risk'] = device_risk_input(
+                request, device_risk, device_risk_required,
+                lambda: [device_risk_field(request.form), device_risk_field(request.get_json(silent=True)),
+                         headers_in['device_risk']],
+            )
             result = run_guard(
                 tq, uid, action,
                 details=details() if details else None,
                 reference_id=reference_id() if reference_id else None,
                 context=context() if context else None,
                 ip=request.remote_addr, user_agent=request.headers.get('User-Agent'),
-                **guard_input_from_headers(lambda name: request.headers.get(name)),
+                passkey_capable=passkey_capable is True,
+                **headers_in,
                 **silent_input_from_headers(silent_sign_in, lambda name: request.headers.get(name)),
             )
             if 'approved' in result:
@@ -1876,8 +2036,8 @@ from fastapi.responses import JSONResponse, Response
 
 from ..client import Touchque
 from ..guard import (
-    ErrorBody, SilentSignIn, _custom_body, _error_body_failed, _refusal, guard_input_from_headers, run_guard,
-    silent_input_from_headers,
+    DeviceRiskSource, ErrorBody, SilentSignIn, _custom_body, _error_body_failed, _refusal, device_risk_input,
+    guard_input_from_headers, run_guard, silent_input_from_headers,
 )
 from ..guard import guard_response as _guard_response
 from ..relay import RELAY_ROUTES, RelayHandler
@@ -1942,6 +2102,9 @@ def RequireTouchque(  # noqa: N802 — reads as a dependency factory, PascalCase
     silent_sign_in: SilentSignIn = False,
     context: Optional[Callable[[Request], Any]] = None,
     error_body: Optional[ErrorBody] = None,
+    device_risk: DeviceRiskSource = None,
+    device_risk_required: bool = False,
+    passkey_capable: bool = False,
 ) -> Callable[[Request], Any]:
     """
     ``client``: default ``get_default_client()``, built from ``TQ_API_KEY`` /
@@ -1965,6 +2128,21 @@ def RequireTouchque(  # noqa: N802 — reads as a dependency factory, PascalCase
 
     ``context``: for your Touchque Actions only (``event.context``), e.g. the
     user's roles. Never shown on the phone.
+
+    ``device_risk``: the page's Device risk identification. Default: the
+    ``X-Touchque-Device`` header (``@touchque/web`` sends it), forwarded as it
+    came on a new attempt (the push and the silent check). The body is never
+    read here, so your route still gets it: to forward a form's
+    ``touchque_request_id``, read it yourself (a callable, sync or async,
+    given the request). ``False`` forwards nothing.
+    ``device_risk_required=True``: this route's pages always carry the Device
+    risk tag, so a request without the identification is sent as ``''``
+    (``device_identification_missing``, measured only).
+
+    ``passkey_capable=True``: your page runs the passkey step (``@touchque/web``
+    with the relay router mounted): when Touchque's risk check asks for a
+    phishing-resistant approval and the user has a passkey, the step is the
+    passkey instead of a push. Default ``False``.
 
     ``error_body``: your app's own error shape for the refusals (401, 403,
     408, 423, 429, 500, 503), e.g.
@@ -1995,12 +2173,24 @@ def RequireTouchque(  # noqa: N802 — reads as a dependency factory, PascalCase
         ctx = context(request) if context else None
         if hasattr(ctx, '__await__'):
             ctx = await ctx
+        headers_in = guard_input_from_headers(lambda name: request.headers.get(name))
+        own = None
+        if callable(device_risk):
+            own = device_risk(request)
+            if hasattr(own, '__await__'):
+                own = await own
+        # Header only: reading the body here would take it from your route.
+        headers_in['device_risk'] = device_risk_input(
+            request, (lambda _req: own) if callable(device_risk) else device_risk, device_risk_required,
+            lambda: [headers_in['device_risk']],
+        )
 
         result = await anyio.to_thread.run_sync(lambda: run_guard(
             tq, uid, action, details=det, reference_id=ref, context=ctx,
             ip=request.client.host if request.client else None,
             user_agent=request.headers.get('user-agent'),
-            **guard_input_from_headers(lambda name: request.headers.get(name)),
+            passkey_capable=passkey_capable is True,
+            **headers_in,
             **silent_input_from_headers(silent_sign_in, lambda name: request.headers.get(name)),
         ))
         if 'approved' in result:
@@ -2150,7 +2340,10 @@ from django.urls import re_path
 from django.views.decorators.csrf import csrf_exempt as _csrf_exempt
 
 from ..client import Touchque
-from ..guard import ErrorBody, SilentSignIn, guard_input_from_headers, run_guard, silent_input_from_headers
+from ..guard import (
+    DeviceRiskSource, ErrorBody, SilentSignIn, device_risk_field, device_risk_input, guard_input_from_headers, run_guard,
+    silent_input_from_headers,
+)
 from ..guard import guard_response as _guard_response
 from ..relay import RelayHandler
 from ..steps import LoginDetails
@@ -2191,6 +2384,9 @@ def require_touchque(
     silent_sign_in: SilentSignIn = False,
     context: Optional[Callable[[HttpRequest], Optional[Dict[str, Any]]]] = None,
     error_body: Optional[ErrorBody] = None,
+    device_risk: DeviceRiskSource = None,
+    device_risk_required: bool = False,
+    passkey_capable: bool = False,
 ) -> Callable:
     """
     ``client``: default ``get_default_client()``, built from ``TQ_API_KEY`` /
@@ -2216,6 +2412,21 @@ def require_touchque(
     ``context``: for your Touchque Actions only (``event.context``), e.g. the
     user's roles. Never shown on the phone.
 
+    ``device_risk``: the page's Device risk identification. Default: the
+    ``touchque_request_id`` field of ``request.POST`` (a form; the tag fills
+    it), then of a JSON body, then the ``X-Touchque-Device`` header
+    (``@touchque/web`` sends it), forwarded as it came on a new attempt (the
+    push and the silent check). ``False`` forwards nothing; a callable (given
+    the request) is your own source. ``device_risk_required=True``: this
+    route's pages always carry the Device risk tag, so a request without the
+    identification is sent as ``''`` (``device_identification_missing``,
+    measured only).
+
+    ``passkey_capable=True``: your page runs the passkey step (``@touchque/web``
+    with the relay URLs mounted): when Touchque's risk check asks for a
+    phishing-resistant approval and the user has a passkey, the step is the
+    passkey instead of a push. Default ``False``.
+
     ``error_body``: your app's own error shape for the refusals (401, 403,
     408, 423, 429, 500, 503), e.g.
     ``error_body=lambda r: {'message': r['message'], 'code': r['code']}``.
@@ -2234,13 +2445,19 @@ def require_touchque(
         @functools.wraps(view)
         def wrapped(request: HttpRequest, *args: Any, **kwargs: Any) -> Any:
             uid = user_of(request)
+            headers_in = guard_input_from_headers(lambda name: request.headers.get(name))
+            headers_in['device_risk'] = device_risk_input(
+                request, device_risk, device_risk_required,
+                lambda: [_form_field(request), _json_field(request), headers_in['device_risk']],
+            )
             result = run_guard(
                 tq, uid, action,
                 details=details(request) if details else None,
                 reference_id=reference_id(request) if reference_id else None,
                 context=context(request) if context else None,
                 ip=request.META.get('REMOTE_ADDR'), user_agent=request.META.get('HTTP_USER_AGENT'),
-                **guard_input_from_headers(lambda name: request.headers.get(name)),
+                passkey_capable=passkey_capable is True,
+                **headers_in,
                 **silent_input_from_headers(silent_sign_in, lambda name: request.headers.get(name)),
             )
             if 'approved' in result:
@@ -2266,6 +2483,26 @@ def _json_body(request: HttpRequest) -> Any:
     try:
         return json.loads(request.body)
     except ValueError:
+        return None
+
+
+def _json_field(request: HttpRequest) -> Any:
+    """A JSON body's ``touchque_request_id``; ``None`` when the body cannot be
+    read (too large, or the view's middleware already read the stream)."""
+    try:
+        return device_risk_field(_json_body(request))
+    except Exception:  # noqa: BLE001 - the view gets the same error when it reads the body
+        return None
+
+
+def _form_field(request: HttpRequest) -> Any:
+    """The form's ``touchque_request_id`` (``request.POST``), only for a form
+    body: anything else is left unread for the view."""
+    if request.content_type not in ('application/x-www-form-urlencoded', 'multipart/form-data'):
+        return None
+    try:
+        return device_risk_field(request.POST)
+    except Exception:  # noqa: BLE001 - a body Django cannot parse carries no identification
         return None
 
 
@@ -3400,3 +3637,105 @@ class Identity:
         """Stops asking your user database; accounts already moved in stay. Returns {} (204), also when none is set;
         404 ``not_enabled`` means Touchque Login is not set up."""
         return self._http.delete('/identity/user-store')
+
+# ─────────────────────────────────────────────────────────────
+# From touchque/resources/action_types.py — tq.action_types: action types: define/list, the category (6.1)
+# ─────────────────────────────────────────────────────────────
+
+import sys
+from typing import Any, Dict, List, Optional
+
+from ..http_client import HttpClient
+
+if sys.version_info >= (3, 8):
+    from typing import TypedDict
+else:  # pragma: no cover - Python 3.7 has no typing.TypedDict: the same name, as a dict subclass
+    TypedDict = dict
+
+# The Second Thought questions an action type can ask (at most two).
+SECOND_THOUGHT_QUESTIONS = (
+    'someone_guiding',
+    'safe_account',
+    'remote_access',
+    'asked_for_code',
+    'support_call',
+    'met_online',
+    'promised_return',
+    'know_recipient',
+    'sim_in_hand',
+)
+
+# The categories an action type can have; they group the action type
+# statistics (dashboard → Action types → Statistics).
+ACTION_TYPE_CATEGORIES = (
+    'sign_in',
+    'payment',
+    'transfer',
+    'account',
+    'security',
+    'data_access',
+    'admin',
+    'other',
+)
+
+_KEEP: Any = object()
+
+
+class ActionType(TypedDict):
+    """An action type as ``action_types.define()`` and ``action_types.list()``
+    return it, plain JSON. Other keys the API sends (``integrationId``,
+    ``createdAt``…) are kept as they came."""
+    id: str
+    type: str
+    name: str
+    description: str
+    critical: bool
+    #: ``False`` when an admin turned it off in the Dashboard.
+    active: bool
+    #: ``{'questions': [...], 'locale': ...}``, or ``None`` when off.
+    secondThought: Optional[Dict[str, Any]]
+    #: One of ``ACTION_TYPE_CATEGORIES``, or ``None`` when it has none (or the server is older).
+    category: Optional[str]
+
+
+class ActionTypes:
+    """Action types ("LOGIN", "SEND_MONEY", …) — what a user is asked to
+    approve. Define them from code at start-up instead of clicking them
+    into the Dashboard. (Before 4.0 this was ``tq.actions``; ``tq.actions``
+    is Touchque Actions now.)"""
+
+    def __init__(self, http: HttpClient):
+        self._http = http
+
+    def define(self, type: str, name: Optional[str] = None, description: Optional[str] = None,
+               critical: Optional[bool] = None, second_thought: Optional[Dict[str, Any]] = _KEEP,
+               category: Optional[str] = _KEEP) -> ActionType:
+        """Creates the action type, or updates its name, description,
+        critical flag, Second Thought questions and category. Safe to call on
+        every start-up: it never re-enables a type an admin disabled.
+
+        ``second_thought``: ``{'questions': [...], 'locale': 'tr'|'en'}``, at
+        most two of ``SECOND_THOUGHT_QUESTIONS``, asked on the phone before
+        Approve. A risky answer never refuses: the approval comes back
+        ``provisional`` and the phone asks "Was this you?" later. ``None``
+        turns them off; leave it out to keep what the Dashboard has.
+
+        ``category``: one of ``ACTION_TYPE_CATEGORIES`` (case does not
+        matter; stored lower-case), which groups the action type statistics.
+        ``None`` clears it; leave it out to keep what the Dashboard has. Any
+        other value raises ``TouchqueAPIException`` (400 ``invalid_request``,
+        ``data['field'] == 'category'``).
+        """
+        body: Dict[str, Any] = {'type': type, 'name': name or type}
+        if description is not None:
+            body['description'] = description
+        if critical is not None:
+            body['critical'] = critical
+        if second_thought is not _KEEP:
+            body['secondThought'] = second_thought
+        if category is not _KEEP:
+            body['category'] = category
+        return self._http.post('/action-types', body)  # type: ignore[return-value]
+
+    def list(self) -> List[ActionType]:
+        return self._http.get('/action-types')  # type: ignore[return-value]

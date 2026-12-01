@@ -130,6 +130,29 @@ type ResetSecretResponse struct {
 	RecoveryCodes    []string `json:"recoveryCodes"`
 }
 
+// Risk levels: how risky Touchque's risk engine found a request, in one word
+// instead of a score (the RiskLevel of LoginRequestResponse,
+// LoginStatusResponse, WebAuthnPrimaryVerifyResponse, the offline answers and
+// Recovery, and riskLevel in the login-result webhooks). Empty from older
+// servers. New values may be added in minor versions. RiskScore, where an
+// answer still has it, is a capped sum of flag weights, not a probability:
+// compare RiskLevel instead.
+const (
+	// RiskLevelLow: allowed without number matching.
+	RiskLevelLow = "low"
+	// RiskLevelMedium: number matching for a signal that is not a blind spot.
+	RiskLevelMedium = "medium"
+	// RiskLevelHigh: a hard signal.
+	RiskLevelHigh = "high"
+	// RiskLevelCritical: the risk engine refused it (BLOCK).
+	RiskLevelCritical = "critical"
+	// RiskLevelUnknown: the only friction is a blind spot (no usable address,
+	// counters unavailable).
+	RiskLevelUnknown = "unknown"
+	// RiskLevelUnavailable: the risk engine gave no verdict.
+	RiskLevelUnavailable = "unavailable"
+)
+
 // LoginRequestResponse represents the response from initiating a login request
 type LoginRequestResponse struct {
 	RequestID     string `json:"requestId"`
@@ -144,6 +167,9 @@ type LoginRequestResponse struct {
 	// Reasons say why number matching or a passkey is needed (a fixed list,
 	// never a score); empty for a plain push.
 	Reasons []RiskReason `json:"reasons,omitempty"`
+	// RiskLevel is how risky Touchque's risk engine found the request (see
+	// RiskLevelLow); empty from older servers.
+	RiskLevel string `json:"riskLevel,omitempty"`
 	// RequiresPasskey is true when a phishing-resistant policy demands a
 	// passkey approval — no push was sent for this request.
 	RequiresPasskey bool `json:"requiresPasskey,omitempty"`
@@ -302,13 +328,28 @@ type WebAuthnPrimaryOptionsResponse struct {
 
 // WebAuthnPrimaryVerifyResponse is returned by WebAuthn.PrimaryVerify. On
 // Success the RequestID is a CONFIRMED LoginRequest; on !Success with
-// RequiresStepUp, start the normal Login.Request / number-match flow instead.
+// RequiresStepUp, start the normal Login.Request / number-match flow instead,
+// with CorrelationID as its ParentCorrelationID.
 type WebAuthnPrimaryVerifyResponse struct {
-	Success          bool    `json:"success"`
-	RequiresStepUp   bool    `json:"requiresStepUp,omitempty"`
-	ExternalUsername string  `json:"externalUsername"`
-	RiskScore        float64 `json:"riskScore"`
-	RequestID        string  `json:"requestId,omitempty"`
+	Success          bool   `json:"success"`
+	RequiresStepUp   bool   `json:"requiresStepUp,omitempty"`
+	ExternalUsername string `json:"externalUsername"`
+	// RiskScore is a capped sum of the risk flags' weights, not a probability:
+	// compare RiskLevel instead.
+	RiskScore float64 `json:"riskScore"`
+	// RiskLevel is how risky the risk engine found the sign-in (see
+	// RiskLevelLow); empty from older servers.
+	RiskLevel string `json:"riskLevel,omitempty"`
+	RequestID string `json:"requestId,omitempty"`
+	// CorrelationID (with RequiresStepUp): this sign-in's id. Pass it as
+	// ParentCorrelationID on the login request that steps it up, within 10
+	// minutes. Empty from older servers.
+	CorrelationID string `json:"correlationId,omitempty"`
+	// CaseCode is the "Why?" case code of this decision (K7P-2QX).
+	CaseCode string `json:"caseCode,omitempty"`
+	// Reasons say why it needs a step-up (a fixed list, never a score); empty
+	// when it does not.
+	Reasons []RiskReason `json:"reasons,omitempty"`
 }
 
 // WebAuthnCredentialSummary is one entry from WebAuthn.ListCredentials.
@@ -344,6 +385,9 @@ type LoginStatusResponse struct {
 	// ExpiresAt is the request's live expiry (ISO 8601): a Vishing Shield
 	// escalation to a passkey extends it.
 	ExpiresAt string `json:"expiresAt,omitempty"`
+	// RiskLevel is how risky Touchque's risk engine found the request (see
+	// RiskLevelLow); empty from older servers.
+	RiskLevel string `json:"riskLevel,omitempty"`
 	// Reply: a request made with Reply, once the person typed it back (the
 	// ciphertext only; OpenCodeReply opens it). nil for a CONFIRMED request
 	// approved without typing (an older app).
@@ -688,6 +732,18 @@ type StartOptions struct {
 	BrowserProof string
 	// Context is for your Touchque Actions only (event.context). Never shown on the phone.
 	Context map[string]interface{}
+	// DeviceRiskRequestID: the page's Device risk identification, as it came
+	// (touchque_request_id or X-Touchque-Device), cut to 64 characters.
+	// DeviceRiskRequired sends an empty one as "": the page should have
+	// carried one and did not.
+	DeviceRiskRequestID string
+	DeviceRiskRequired  bool
+	// ParentCorrelationID: the silent check (or passkey step-up) this push
+	// follows: its CorrelationID.
+	ParentCorrelationID string
+	// PasskeyCapable: your page can run the passkey step (StepPasskeyRequired)
+	// for this request.
+	PasskeyCapable bool
 }
 
 // normalizeDetails matches the API's own normalization: nil in, nil out.
@@ -719,7 +775,10 @@ func detailsDigest(details []LoginDetail) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Start starts an approval for action — never waits.
+// Start starts an approval for action — never waits. When the risk check gave
+// no verdict and the workspace refuses then, it returns the 503 *APIError that
+// matches ErrRiskUnavailable (Retryable, RetryAfter, CaseCode); the guards
+// answer it as 503 unavailable with retryAfter.
 func (c *Client) Start(action, user string, opts StartOptions) (*Step, error) {
 	if user == "" {
 		return nil, &ConfigError{Message: "touchque: Start() needs the user id"}
@@ -728,7 +787,9 @@ func (c *Client) Start(action, user string, opts StartOptions) (*Step, error) {
 	res, err := c.Login.RequestWithOptions(LoginRequestOptions{
 		ExternalUsername: user, Type: action, ReferenceID: opts.ReferenceID,
 		ClientIP: opts.IP, UserAgent: opts.UserAgent, Details: norm, BrowserProof: opts.BrowserProof,
-		Context: opts.Context,
+		Context:             opts.Context,
+		DeviceRiskRequestID: opts.DeviceRiskRequestID, DeviceRiskRequired: opts.DeviceRiskRequired,
+		ParentCorrelationID: opts.ParentCorrelationID, PasskeyCapable: opts.PasskeyCapable,
 	})
 	if err == nil {
 		var canary *Canary
@@ -1038,6 +1099,28 @@ type OfflineChallengeOptions struct {
 	// IncludeQRTerminal also returns QRTerminal: the QR drawn with Unicode
 	// half blocks, ready to print in a terminal.
 	IncludeQRTerminal bool
+
+	// The QR is a sign-in like a push: what the page sent and what your system
+	// knows, as LoginRequestOptions takes them (DeviceRiskRequestID cut to 64
+	// characters; DeviceRiskRequired sends an empty one as "").
+	DeviceRiskRequestID string
+	DeviceRiskRequired  bool
+	DeviceRisk          string
+	ClientSignals       string
+	SecurityChanges     *SecurityChanges
+	Context             map[string]interface{}
+	// PasskeyCapable: your page can run a passkey ceremony for this sign-in, so
+	// when Touchque's risk check asks for a phishing-resistant approval the QR
+	// is refused with passkey_required and your page asks for the passkey;
+	// without it, the QR keeps its number matching. Sent only when true.
+	PasskeyCapable bool
+}
+
+func (o OfflineChallengeOptions) evidence() riskEvidence {
+	return riskEvidence{
+		DeviceRiskRequestID: o.DeviceRiskRequestID, DeviceRiskRequired: o.DeviceRiskRequired, DeviceRisk: o.DeviceRisk,
+		ClientSignals: o.ClientSignals, SecurityChanges: o.SecurityChanges, Context: o.Context,
+	}
 }
 
 // OfflineChallengeResponse is returned by Challenge.
@@ -1064,9 +1147,18 @@ type OfflineChallengeResponse struct {
 	// ChallengeCode is the number to print under the QR (number matching).
 	// Empty when the QR needs no number matching.
 	ChallengeCode string `json:"challengeCode,omitempty"`
+	// CaseCode is the "Why?" case code of this decision (K7P-2QX), as on Login.Request.
+	CaseCode string `json:"caseCode,omitempty"`
+	// Reasons say why number matching is needed (a fixed list, never a score);
+	// empty when it is not.
+	Reasons []RiskReason `json:"reasons,omitempty"`
+	// RiskLevel is how risky the risk engine found it (see RiskLevelLow).
+	RiskLevel string `json:"riskLevel,omitempty"`
 }
 
-// Challenge issues an offline QR challenge.
+// Challenge issues an offline QR challenge. Refusals are an *APIError: 403
+// passkey_required (Reason "action" or "risk"), phone_not_attested or blocked
+// (Reason "action"), and 503 risk_unavailable (errors.Is ErrRiskUnavailable).
 func (o *OfflineResource) Challenge(opts OfflineChallengeOptions) (*OfflineChallengeResponse, error) {
 	loginType := opts.Type
 	if loginType == "" {
@@ -1100,6 +1192,10 @@ func (o *OfflineResource) Challenge(opts OfflineChallengeOptions) (*OfflineChall
 	if opts.IncludeQRTerminal {
 		body["includeQrTerminal"] = true
 	}
+	opts.evidence().addTo(body)
+	if opts.PasskeyCapable {
+		body["passkeyCapable"] = true
+	}
 	res, err := o.http.post("/offline/challenge", body)
 	if err != nil {
 		return nil, err
@@ -1132,21 +1228,40 @@ func (o *OfflineResource) Challenge(opts OfflineChallengeOptions) (*OfflineChall
 	if v, ok := res["challengeCode"].(string); ok {
 		resp.ChallengeCode = v
 	}
+	resp.CaseCode, _ = res["caseCode"].(string)
+	resp.Reasons = parseRiskReasons(res["reasons"])
+	resp.RiskLevel, _ = res["riskLevel"].(string)
 	return resp, nil
 }
 
 // OfflineVerifyResult is common to Verify and VerifyTotp: never an error for
 // a wrong/expired/used code — check Approved. Reason is one of invalid_code |
 // locked | expired | used | unknown_challenge | request_rejected | too_many_failures |
-// device_not_enrolled.
+// device_not_enrolled | passkey_required | phone_not_attested | blocked. For the
+// last three, Detail says what lay behind it when the API names it ("action":
+// one of your Touchque Actions, "risk": the risk check) and CaseCode is the
+// refusal's case code. A 503 risk_unavailable is an error (errors.Is
+// ErrRiskUnavailable), never a result.
 type OfflineVerifyResult struct {
 	Approved         bool   `json:"approved"`
 	Reason           string `json:"reason,omitempty"`
+	Detail           string `json:"detail,omitempty"`
 	AttemptsLeft     int    `json:"attemptsLeft,omitempty"`
 	ChallengeID      string `json:"challengeId,omitempty"`
 	ExternalUsername string `json:"externalUsername,omitempty"`
 	Type             string `json:"type,omitempty"`
+	// CaseCode is the "Why?" case code of this decision (K7P-2QX), to show the user.
+	CaseCode string `json:"caseCode,omitempty"`
+	// Reasons say why the risk check asked for more (a fixed list, never a
+	// score); empty when it did not.
+	Reasons []RiskReason `json:"reasons,omitempty"`
+	// RiskLevel is how risky the risk engine found it (see RiskLevelLow).
+	RiskLevel string `json:"riskLevel,omitempty"`
 }
+
+// offlineRefusalCodes are refusals in the API's error shape ({code, reason}):
+// the code is the result's Reason, and the API's reason ("action", "risk") its Detail.
+var offlineRefusalCodes = map[string]bool{ErrorCodePasskeyRequired: true, ErrorCodePhoneNotAttested: true, ErrorCodeBlocked: true}
 
 // Verify checks the 7-character code shown on the phone.
 func (o *OfflineResource) Verify(challengeID, code string) (*OfflineVerifyResult, error) {
@@ -1156,7 +1271,8 @@ func (o *OfflineResource) Verify(challengeID, code string) (*OfflineVerifyResult
 }
 
 // VerifyTotp checks the rolling time-based code (no QR scan needed). Refused
-// for critical action types.
+// for critical action types. VerifyTotpWithOptions also takes the page's
+// evidence.
 func (o *OfflineResource) VerifyTotp(externalUsername, code, loginType, clientIP string) (*OfflineVerifyResult, error) {
 	return o.VerifyTotpFor(externalUsername, code, loginType, clientIP, "")
 }
@@ -1165,15 +1281,62 @@ func (o *OfflineResource) VerifyTotp(externalUsername, code, loginType, clientIP
 // is that push, and a code is refused (reason "request_rejected") once the phone
 // rejected it.
 func (o *OfflineResource) VerifyTotpFor(externalUsername, code, loginType, clientIP, requestID string) (*OfflineVerifyResult, error) {
+	return o.VerifyTotpWithOptions(OfflineTotpVerifyOptions{ExternalUsername: externalUsername, Code: code, Type: loginType, ClientIP: clientIP, RequestID: requestID})
+}
+
+// OfflineTotpVerifyOptions holds every POST /offline/totp/verify field.
+type OfflineTotpVerifyOptions struct {
+	ExternalUsername string
+	Code             string
+	// Type is the action the code is for (defaults to "LOGIN"); critical actions are refused.
+	Type      string
+	ClientIP  string
+	UserAgent string
+	// RequestID is the push this sign-in belongs to: a code is refused
+	// (reason "request_rejected") once the phone rejected it.
+	RequestID string
+
+	// The code is a sign-in like a push: what the page sent and what your
+	// system knows, as LoginRequestOptions takes them (DeviceRiskRequestID cut
+	// to 64 characters; DeviceRiskRequired sends an empty one as "").
+	DeviceRiskRequestID string
+	DeviceRiskRequired  bool
+	DeviceRisk          string
+	ClientSignals       string
+	SecurityChanges     *SecurityChanges
+	Context             map[string]interface{}
+	// PasskeyCapable: your page can run a passkey ceremony for this sign-in
+	// (see OfflineChallengeOptions.PasskeyCapable). Sent only when true.
+	PasskeyCapable bool
+}
+
+// VerifyTotpWithOptions checks the rolling time-based code with every option.
+// Like Challenge, it takes the end user's UserAgent and the page's evidence
+// and answers CaseCode, Reasons and RiskLevel. A refusal is a result with
+// Reason (passkey_required with Detail "action" or "risk",
+// phone_not_attested, blocked); a 503 risk_unavailable is an error that
+// errors.Is matches to ErrRiskUnavailable.
+func (o *OfflineResource) VerifyTotpWithOptions(opts OfflineTotpVerifyOptions) (*OfflineVerifyResult, error) {
+	loginType := opts.Type
 	if loginType == "" {
 		loginType = "LOGIN"
 	}
-	body := map[string]interface{}{"externalUsername": externalUsername, "code": code, "type": loginType}
-	if clientIP != "" {
-		body["clientIp"] = clientIP
+	body := map[string]interface{}{"externalUsername": opts.ExternalUsername, "code": opts.Code, "type": loginType}
+	if opts.ClientIP != "" {
+		body["clientIp"] = opts.ClientIP
 	}
-	if requestID != "" {
-		body["requestId"] = requestID
+	if opts.UserAgent != "" {
+		body["userAgent"] = opts.UserAgent
+	}
+	if opts.RequestID != "" {
+		body["requestId"] = opts.RequestID
+	}
+	riskEvidence{
+		DeviceRiskRequestID: opts.DeviceRiskRequestID, DeviceRiskRequired: opts.DeviceRiskRequired, DeviceRisk: opts.DeviceRisk,
+		ClientSignals: opts.ClientSignals, SecurityChanges: opts.SecurityChanges, Context: opts.Context,
+	}.addTo(body)
+	if opts.PasskeyCapable {
+		body["passkeyCapable"] = true
 	}
 	return o.notApprovedAsResult(func() (map[string]interface{}, error) {
 		return o.http.post("/offline/totp/verify", body)
@@ -1184,13 +1347,24 @@ func (o *OfflineResource) notApprovedAsResult(call func() (map[string]interface{
 	res, err := call()
 	if err != nil {
 		if apiErr, ok := err.(*APIError); ok && apiErr.StatusCode < 500 {
-			r := &OfflineVerifyResult{Approved: false, AttemptsLeft: apiErr.AttemptsLeft}
-			if apiErr.Reason != "" {
+			r := &OfflineVerifyResult{Approved: false, AttemptsLeft: apiErr.AttemptsLeft, CaseCode: apiErr.CaseCode}
+			if offlineRefusalCodes[apiErr.Code] {
+				// A refusal in the API's {code, reason} shape: the code is the
+				// reason, and the API's reason ("action", "risk") says what lay behind it.
+				r.Reason = apiErr.Code
+				if apiErr.Reason != apiErr.Code {
+					r.Detail = apiErr.Reason
+				}
+			} else if apiErr.Reason != "" {
 				r.Reason = apiErr.Reason
 			} else if apiErr.Code != "" {
 				r.Reason = apiErr.Code
 			} else if e, ok := apiErr.Data["error"].(string); ok {
 				r.Reason = e
+			}
+			// POST /offline/totp/verify names what refused the code in blockedBy.
+			if b, ok := apiErr.Data["blockedBy"].(string); ok && b != "" {
+				r.Detail = b
 			}
 			return r, nil
 		}
@@ -1209,6 +1383,9 @@ func (o *OfflineResource) notApprovedAsResult(call func() (map[string]interface{
 	if v, ok := res["type"].(string); ok {
 		resp.Type = v
 	}
+	resp.CaseCode, _ = res["caseCode"].(string)
+	resp.Reasons = parseRiskReasons(res["reasons"])
+	resp.RiskLevel, _ = res["riskLevel"].(string)
 	return resp, nil
 }
 
@@ -1282,8 +1459,27 @@ type LoginRequestOptions struct {
 	// admin marked "step up always" asks at once.
 	DeviceRisk string
 	// DeviceRiskRequestID: the Touchque Device Risk identification's requestId
-	// (from the Device Risk SDK's tag or identify call); optional, preferred over DeviceRisk.
+	// (from the Device Risk SDK's tag: its touchque_request_id form field or the
+	// X-Touchque-Device header, or its identify call), as it came, for this
+	// account only; optional, preferred over DeviceRisk; cut to 64 characters.
 	DeviceRiskRequestID string
+	// DeviceRiskRequired: the page runs the Device risk tag, so an empty
+	// DeviceRiskRequestID is sent as "": the page should have carried an
+	// identification and did not (device_identification_missing, measured
+	// only). Leave it false on pages without the tag: an empty
+	// DeviceRiskRequestID is then left out.
+	DeviceRiskRequired bool
+	// ParentCorrelationID: the sign-in this request belongs to, the
+	// CorrelationID of the Risk.Check (or of the passkey sign-in step-up) that
+	// came before it for the same user, within 10 minutes. Touchque's risk
+	// engine then reads them as one sign-in; any other value is ignored.
+	ParentCorrelationID string
+	// PasskeyCapable: your page can run a passkey ceremony for this request
+	// (@touchque/web passkeys.approveLogin). When Touchque's risk check asks
+	// for a phishing-resistant approval and the user has a passkey, the
+	// request then waits for the passkey (RequiresPasskey) instead of a push.
+	// Sent only when true.
+	PasskeyCapable bool
 	// Details: transaction context for the approval screen. At most 8
 	// entries, labels <= 40 and values <= 120 characters; the API rejects
 	// (never truncates) anything outside those limits. Build it from
@@ -1363,7 +1559,16 @@ func (l *LoginResource) Request(externalUsername string, loginType string, refer
 }
 
 // RequestWithOptions sends a 2FA login/approval request with every option,
-// including Details.
+// including Details. The answer has CaseCode, Reasons and RiskLevel. A 503
+// risk_unavailable (the risk check could not answer and your workspace refuses
+// then) is an *APIError that errors.Is matches to ErrRiskUnavailable:
+// retryable after its RetryAfter seconds.
+//
+//	risk, _ := tq.Risk.Check(ctx, touchque.RiskCheckOptions{ExternalUsername: user, DeviceRiskRequestID: device, DeviceRiskRequired: true})
+//	sent, err := tq.Login.RequestWithOptions(touchque.LoginRequestOptions{
+//		ExternalUsername: user, ClientIP: ip, DeviceRiskRequestID: device, DeviceRiskRequired: true,
+//		ParentCorrelationID: risk.CorrelationID, // the push and the check are one sign-in
+//	})
 func (l *LoginResource) RequestWithOptions(opts LoginRequestOptions) (*LoginRequestResponse, error) {
 	loginType := opts.Type
 	if loginType == "" {
@@ -1406,20 +1611,15 @@ func (l *LoginResource) RequestWithOptions(opts LoginRequestOptions) (*LoginRequ
 	if opts.BrowserProof != "" {
 		payload["browserProof"] = opts.BrowserProof
 	}
-	if opts.ClientSignals != "" {
-		payload["clientSignals"] = opts.ClientSignals
+	riskEvidence{
+		DeviceRiskRequestID: opts.DeviceRiskRequestID, DeviceRiskRequired: opts.DeviceRiskRequired, DeviceRisk: opts.DeviceRisk,
+		ClientSignals: opts.ClientSignals, SecurityChanges: opts.SecurityChanges, Context: opts.Context,
+	}.addTo(payload)
+	if opts.ParentCorrelationID != "" {
+		payload["parentCorrelationId"] = opts.ParentCorrelationID
 	}
-	if opts.DeviceRisk != "" {
-		payload["deviceRisk"] = opts.DeviceRisk
-	}
-	if opts.DeviceRiskRequestID != "" {
-		payload["deviceRiskRequestId"] = opts.DeviceRiskRequestID
-	}
-	if len(opts.Context) > 0 {
-		payload["context"] = opts.Context
-	}
-	if changes := securityChangesBody(opts.SecurityChanges); len(changes) > 0 {
-		payload["securityChanges"] = changes
+	if opts.PasskeyCapable {
+		payload["passkeyCapable"] = true
 	}
 	if opts.Destination != nil {
 		payload["destination"] = opts.Destination
@@ -1460,6 +1660,7 @@ func (l *LoginResource) RequestWithOptions(opts LoginRequestOptions) (*LoginRequ
 	if cc, ok := res["caseCode"].(string); ok {
 		resp.CaseCode = cc
 	}
+	resp.RiskLevel, _ = res["riskLevel"].(string)
 	if d, ok := res["destination"].(map[string]interface{}); ok {
 		check := &DestinationCheck{}
 		if decodeInto(d, check) == nil {
@@ -1529,7 +1730,8 @@ func parseDetails(res map[string]interface{}) []LoginDetail {
 	return out
 }
 
-// Status checks the current status of a login request.
+// Status checks the current status of a login request. The answer repeats the
+// request's RiskLevel (empty from older servers).
 func (l *LoginResource) Status(requestID string) (*LoginStatusResponse, error) {
 	return l.statusCtx(context.Background(), requestID)
 }
@@ -1567,6 +1769,7 @@ func (l *LoginResource) statusCtx(ctx context.Context, requestID string) (*Login
 	if v, ok := res["expiresAt"].(string); ok {
 		resp.ExpiresAt = v
 	}
+	resp.RiskLevel, _ = res["riskLevel"].(string)
 	resp.Assurance = parseAssurance(res)
 	resp.ShieldFields = parseShieldFields(res)
 	if r, ok := res["reply"].(map[string]interface{}); ok {
@@ -1885,6 +2088,22 @@ type RequireOptions struct {
 	// Context is for your Touchque Actions only (event.context): roles,
 	// plan, amount… Never shown on the phone.
 	Context func(*http.Request) map[string]interface{}
+	// DeviceRisk: the page's Device risk identification. nil (default): the
+	// X-Touchque-Device header (@touchque/web sends it), forwarded as it came
+	// on a new attempt (the push and the silent check). The body is never
+	// read here, so your handler still can: to forward a form's
+	// touchque_request_id, read it yourself here (r.FormValue). A func that
+	// returns "" forwards nothing (unless DeviceRiskRequired).
+	DeviceRisk func(*http.Request) string
+	// DeviceRiskRequired: this route's pages always carry the Device risk
+	// tag, so a request without the identification is sent as ""
+	// (device_identification_missing, measured only). Default false.
+	DeviceRiskRequired bool
+	// PasskeyCapable: your page runs the passkey step (@touchque/web with the
+	// relay mounted, so passkeys.approveLogin works): when Touchque's risk
+	// check asks for a phishing-resistant approval and the user has a
+	// passkey, the step is the passkey instead of a push. Default false.
+	PasskeyCapable bool
 	// ErrorBody: your app's own error shape for the refusals Require sends
 	// (401, 403, 408, 423, 429, 500, 503), e.g.
 	//
@@ -1947,7 +2166,7 @@ func copyStep(s Step) Step {
 
 // setGuardHeaders sets the headers of a result that is not an approval:
 // Cache-Control: no-store, Retry-After when the step has RetryAfter (423,
-// 429), and on a refusal (status >= 400) X-Touchque-State and
+// 429, and a 503 risk_unavailable), and on a refusal (status >= 400) X-Touchque-State and
 // X-Touchque-Reason (when the step has a reason). @touchque/web builds the
 // step from them when the body has no "touchque" (an ErrorBody that is not
 // an object).
@@ -1994,7 +2213,7 @@ func guardRefusal(result GuardResult) GuardRefusal {
 
 // WriteGuardResult sends a RunGuard result that is not an approval, exactly
 // as Require does: the headers (Content-Type: application/json,
-// Cache-Control: no-store, Retry-After on 423 and 429, and on a refusal
+// Cache-Control: no-store, Retry-After on 423, 429 and a 503 risk_unavailable, and on a refusal
 // X-Touchque-State and X-Touchque-Reason), res.Status and the JSON body. Use
 // it only when res.Approved is nil (an approval writes nothing: run your
 // action instead).
@@ -2210,6 +2429,9 @@ func Require(client *Client, action string, next http.Handler, opts RequireOptio
 		if opts.Context != nil {
 			in.Context = opts.Context(r)
 		}
+		// Header only: reading the body would consume it before next.
+		in.DeviceRisk, in.DeviceRiskRequired = deviceRiskInput(r, opts.DeviceRisk, opts.DeviceRiskRequired, nil)
+		in.PasskeyCapable = opts.PasskeyCapable
 		// A nil client is the default one; 500 misconfigured while TQ_API_KEY / TQ_API_SECRET are not set.
 		result := runGuardContext(r.Context(), client, in, guardLogger)
 
@@ -2553,6 +2775,20 @@ type RelayOptions struct {
 	// phone approval in that browser may be (0 = always ask). nil leaves it
 	// to Touchque, which never goes beyond its own limit (7 days).
 	SilentSignInMaxAgeSeconds *int
+
+	// DeviceRisk: the page's Device risk identification, forwarded by POST
+	// /login (the push and the silent check), POST
+	// /passkey/authenticate/verify and passkey registration. nil (default):
+	// the JSON body's touchque_request_id, then the X-Touchque-Device header
+	// (@touchque/web sends it). A func is your own source; one that returns
+	// "" forwards nothing (unless DeviceRiskRequired). The offline routes need
+	// none: Touchque links the push's. POST /login also says passkeyCapable:
+	// this handler's /passkey/login routes run the passkey step.
+	DeviceRisk func(*http.Request) string
+	// DeviceRiskRequired: your sign-in pages always carry the Device risk
+	// tag, so a request without the identification is sent as ""
+	// (device_identification_missing, measured only). Default false.
+	DeviceRiskRequired bool
 }
 
 // AuthenticatedVia says which relay route authenticated the user.
@@ -4305,4 +4541,178 @@ func (d *IdentityCustomDomains) Get(id string) (map[string]interface{}, error) {
 // DNS says (dns). The answer is the domain.
 func (d *IdentityCustomDomains) Verify(id string) (map[string]interface{}, error) {
 	return d.http.post(d.base+"/"+idSeg(id)+"/verify", map[string]interface{}{})
+}
+
+// ─────────────────────────────────────────────────────────────
+// From touchque/action_types.go — client.ActionTypes: action types: define/list, the category (6.1)
+// ─────────────────────────────────────────────────────────────
+
+package touchque
+
+// ActionTypesResource manages action types ("LOGIN", "SEND_MONEY", …) —
+// what a user is asked to approve. Define them from code at start-up instead
+// of clicking them into the Dashboard. (Before v4 this was Client.Actions;
+// Client.Actions is Touchque Actions now.)
+type ActionTypesResource struct {
+	http *httpClient
+}
+
+func newActionTypesResource(http *httpClient) *ActionTypesResource {
+	return &ActionTypesResource{http: http}
+}
+
+// SecondThoughtQuestions are the questions an action type can ask (at most two).
+var SecondThoughtQuestions = []string{
+	"someone_guiding",
+	"safe_account",
+	"remote_access",
+	"asked_for_code",
+	"support_call",
+	"met_online",
+	"promised_return",
+	"know_recipient",
+	"sim_in_hand",
+}
+
+// ActionTypeCategories are the categories an action type can have
+// (ActionType.Category, DefineOptions.Category). Touchque groups its
+// statistics by them. The API matches them case-insensitively and stores
+// them lower-case.
+var ActionTypeCategories = []string{
+	"sign_in",
+	"payment",
+	"transfer",
+	"account",
+	"security",
+	"data_access",
+	"admin",
+	"other",
+}
+
+// SecondThought: short yes/no questions the phone asks before Approve, for
+// actions people get talked into. A risky answer never refuses: the approval
+// comes back provisional, the user's critical actions wait, and the phone
+// asks "Was this you?" later. Hold the action until it is reconfirmed.
+type SecondThought struct {
+	Questions []string `json:"questions"`
+	// Locale is the language on the phone: "tr" (default) or "en".
+	Locale string `json:"locale,omitempty"`
+}
+
+// ActionType is one action type, as returned by Define / List.
+type ActionType struct {
+	ID          string `json:"id"`
+	Type        string `json:"type"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	// Critical actions always use number matching and never accept recovery
+	// / offline time-based codes.
+	Critical bool `json:"critical"`
+	Active   bool `json:"active"`
+	// SecondThought is nil when the type asks no questions.
+	SecondThought *SecondThought `json:"secondThought,omitempty"`
+	// Category is one of ActionTypeCategories, or "" when the type has none.
+	Category string `json:"category,omitempty"`
+}
+
+// DefineOptions holds the optional fields for Define.
+type DefineOptions struct {
+	// Name shown on the phone and in the Dashboard (default: the slug).
+	Name        string
+	Description string
+	// Critical: nil (the zero value pointer) keeps what the Dashboard has.
+	Critical *bool
+	// SecondThought: nil keeps what the Dashboard has; one without questions
+	// turns them off.
+	SecondThought *SecondThought
+	// Category: one of ActionTypeCategories. nil keeps what the Dashboard
+	// has; a pointer to "" clears it (sent as null). Any other value is
+	// refused with a 400 *APIError (Code "invalid_request", Data["field"]
+	// "category").
+	Category *string
+}
+
+// Define creates the action type, or updates its name, description, critical
+// flag, Second Thought questions and category. Safe to call on every start-up: it never re-enables a type an admin
+// disabled.
+func (a *ActionTypesResource) Define(actionType string, opts DefineOptions) (*ActionType, error) {
+	name := opts.Name
+	if name == "" {
+		name = actionType
+	}
+	body := map[string]interface{}{"type": actionType, "name": name}
+	if opts.Description != "" {
+		body["description"] = opts.Description
+	}
+	if opts.Critical != nil {
+		body["critical"] = *opts.Critical
+	}
+	if opts.SecondThought != nil {
+		questions := opts.SecondThought.Questions
+		if questions == nil {
+			questions = []string{}
+		}
+		st := map[string]interface{}{"questions": questions}
+		if opts.SecondThought.Locale != "" {
+			st["locale"] = opts.SecondThought.Locale
+		}
+		body["secondThought"] = st
+	}
+	if opts.Category != nil {
+		if *opts.Category == "" {
+			body["category"] = nil
+		} else {
+			body["category"] = *opts.Category
+		}
+	}
+	res, err := a.http.post("/action-types", body)
+	if err != nil {
+		return nil, err
+	}
+	return parseActionType(res), nil
+}
+
+// List returns every action type defined for this integration.
+func (a *ActionTypesResource) List() ([]ActionType, error) {
+	rows, err := a.http.sendArray("GET", "/action-types", nil)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ActionType, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, *parseActionType(row))
+	}
+	return out, nil
+}
+
+func parseActionType(res map[string]interface{}) *ActionType {
+	a := &ActionType{}
+	if v, ok := res["id"].(string); ok {
+		a.ID = v
+	}
+	if v, ok := res["type"].(string); ok {
+		a.Type = v
+	}
+	if v, ok := res["name"].(string); ok {
+		a.Name = v
+	}
+	if v, ok := res["description"].(string); ok {
+		a.Description = v
+	}
+	if v, ok := res["critical"].(bool); ok {
+		a.Critical = v
+	}
+	if v, ok := res["active"].(bool); ok {
+		a.Active = v
+	}
+	if v, ok := res["secondThought"].(map[string]interface{}); ok {
+		st := &SecondThought{}
+		if decodeInto(v, st) == nil && len(st.Questions) > 0 {
+			a.SecondThought = st
+		}
+	}
+	if v, ok := res["category"].(string); ok {
+		a.Category = v
+	}
+	return a
 }

@@ -380,7 +380,7 @@ function typeBlock(language, symbol) {
     out.push(block.join("\n"));
     i += block.length;
   }
-  return out.length ? cap(out.join("\n\n"), 12000) : null;
+  return out.length ? cap(out.join("\n\n"), 16000) : null;  // one declaration, whole (PHP Guard is 12.8k in 6.1)
 }
 
 // ── The answers ────────────────────────────────────────────────────────────

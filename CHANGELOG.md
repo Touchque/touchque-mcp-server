@@ -1,5 +1,20 @@
 # Changelog
 
+
+## 4.8.0 (2026-12-01)
+
+Action type categories and statistics (owner 2026-12-01, every customer). Needs touchque-dashboard-backend c0ca946
+(and authenticator e562736, dashboard 47ec693) live first. Checked against those commits by an independent review
+with a challenge per finding (10 confirmed, all fixed).
+
+- touchque_define_action_type takes an optional category (sign_in, payment, transfer, account, security,
+  data_access, admin, other) and says so when the server it talks to does not store it yet; the action-type lookup
+  names the category. Changing an existing type's category stays in the dashboard (only create is on the MCP's
+  write list).
+- New read-only tool touchque_action_type_stats: GET /v1/action-types/stats (on the MCP's read list) with from/to,
+  groupBy (type, category, outcome, method, platform, country), compare and filters, summarised in a few lines:
+  totals and the change against the period before, the groups, the busiest days, the per-day numbers for ranges up
+  to 31 days; what the approval rate and the refresh mean. Named in the instructions and the help.
 ## 4.7.4 (2026-11-29)
 
 Touchque Device Risk for Android 1.0.2 (Maven Central, 2026-11-29: seal key fixes) in touchque_pick_sdk product

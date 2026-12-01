@@ -809,3 +809,53 @@ test("4.7.3, 4.7.4: Device Risk for Android 1.0.2 (Maven Central, 2026-11-29); i
   assert.match(all.appFlow, /in Application\.onCreate \(it throws TouchqueDeviceRiskException only on the same two mistakes\), in one process of the app, usually the main one \(the SDK keeps its key and state for one process\)\. 4\)/);
   assert.match(await call("get_touchque_docs", { language: "device-risk-android", section: "Install" }), /touchque-device-risk-android:1\.0\.2/);
 });
+
+test("action type categories and statistics (dashboard-backend c0ca946)", async () => {
+  // define: the category goes to POST /v1/action-types; a wrong one is refused before anything is asked.
+  const ws = fakeWorkspace();
+  const cfg = loadConfig({});
+  assert.match((await callTool("touchque_define_action_type", { type: "PAYOUT", category: "money" }, ws, {}, cfg)).content[0].text, /category: one of sign_in, payment/);
+  const first = await callTool("touchque_define_action_type", { type: "PAYOUT", category: "payment" }, ws, {}, cfg);
+  assert.match(first.content[0].text, /category payment/);
+  const token = /confirmToken: "([^"]+)"/.exec(first.content[0].text)[1];
+  await callTool("touchque_define_action_type", { type: "PAYOUT", category: "payment", confirm: true, confirmToken: token }, ws, {}, cfg);
+  assert.deepEqual(ws.calls[0], ["POST", "/v1/action-types", { type: "PAYOUT", name: "Payout", critical: true, category: "payment" }]);
+
+  // stats: the query is passed through, the answer comes back in a few lines.
+  const asked = [];
+  const day = (d, n, a, r) => ({ day: d, requests: n, approved: a, rejected: r, expired: 0, blocked: 0, pending: 0, other: n - a - r, approvalRate: a + r ? a / (a + r) : null, avgResponseMs: null, within30s: null });
+  const stats = {
+    range: { from: "2026-11-30", to: "2026-12-01", days: 2 }, previous: { from: "2026-11-28", to: "2026-11-29" }, groupBy: "type", filters: { platform: ["ios"] },
+    totals: { requests: 10, approved: 7, rejected: 1, expired: 2, blocked: 0, pending: 0, other: 0, approvalRate: 0.875, avgResponseMs: 8400, within30s: 0.9 },
+    previousTotals: { requests: 8, approved: 6, rejected: 2, expired: 0, blocked: 0, pending: 0, other: 0, approvalRate: 0.75, avgResponseMs: null, within30s: null },
+    series: [day("2026-11-30", 4, 3, 0), day("2026-12-01", 6, 4, 1)],
+    groups: [{ key: "SEND_MONEY", name: "Send money", category: "transfer", requests: 10, approved: 7, rejected: 1, expired: 2, blocked: 0, pending: 0, other: 0, approvalRate: 0.875, avgResponseMs: null, within30s: null, daily: [4, 6] }],
+    options: {}, updatedAt: "2026-12-01T09:00:00.000Z",
+  };
+  const sws = { ...fakeWorkspace(), tryDash: async (p) => { asked.push(p); return p.startsWith("/v1/action-types/stats") ? { data: stats, error: null } : { data: null, error: null }; } };
+  const out = (await callTool("touchque_action_type_stats", { from: "2026-11-30", to: "2026-12-01", platform: "ios", compare: true }, sws, {}, cfg)).content[0].text;
+  assert.equal(asked[0], "/v1/action-types/stats?from=2026-11-30&to=2026-12-01&compare=true&platform=ios");
+  assert.match(out, /2026-11-30 to 2026-12-01 \(2 days, UTC\), only platform ios/);
+  assert.match(out, /Total: 10 requests, approved 7, rejected 1, expired 2, blocked 0, approval rate 87\.5%, answered in 8\.4 s on average \(90% within 30 s\) \(\+25% against 8 the period before\)/);
+  assert.match(out, /- SEND_MONEY "Send money" \[transfer\]: 10 requests/);
+  assert.match(out, /Per day \(requests\/approved\/rejected\): 11-30 4\/3\/0, 12-01 6\/4\/1/);
+  assert.match((await callTool("touchque_action_type_stats", { groupBy: "colour" }, sws, {}, cfg)).content[0].text, /groupBy: one of type, category/);
+  const gone = { ...fakeWorkspace(), tryDash: async () => ({ data: null, error: { status: 404, message: "Not found" } }) };
+  assert.match((await callTool("touchque_action_type_stats", {}, gone, {}, cfg)).content[0].text, /not available here yet/);
+});
+
+test("action type stats review: an old backend dropping the category is said, null arguments are not sent", async () => {
+  const cfg = loadConfig({});
+  const old = fakeWorkspace();
+  old.dash = async (method, p, body) => { old.calls.push([method, p, body]); return { actionType: { type: body.type, name: body.name, critical: body.critical } }; };
+  const first = await callTool("touchque_define_action_type", { type: "REFUND", category: "payment" }, old, {}, cfg);
+  const token = /confirmToken: "([^"]+)"/.exec(first.content[0].text)[1];
+  const done = (await callTool("touchque_define_action_type", { type: "REFUND", category: "payment", confirm: true, confirmToken: token }, old, {}, cfg)).content[0].text;
+  assert.match(done, /done, but without the category/);
+  const asked = [];
+  const sws = { ...fakeWorkspace(), tryDash: async (p) => { asked.push(p); return { data: { range: { from: "a", to: "b", days: 1 }, totals: { requests: 0 }, series: [], groups: [], filters: {} } }; } };
+  const out = (await callTool("touchque_action_type_stats", { from: null, to: null, platform: null, groupBy: null }, sws, {}, cfg)).content[0].text;
+  assert.equal(asked[0], "/v1/action-types/stats");
+  assert.match(out, /No requests in this range/);
+  assert.match(out, /Action types → Statistics/);
+});

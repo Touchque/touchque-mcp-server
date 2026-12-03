@@ -387,7 +387,7 @@ function typeBlock(language, symbol) {
 
 const HELP = `Touchque is an identity platform with two halves.
 - Workforce (a company's own people): Workforce SSO for work apps, Directory & lifecycle, VPN & servers (RADIUS), Shared accounts, Device trust, Threat protection, AI agents & MCP.
-- Customer & developer identity (a company's own app and customers): the 2FA API (phone approval with number matching, passkeys, offline sign; SDKs for Node, PHP, Go, Python, Java, Ruby, .NET), Touchque Login (hosted sign-up and sign-in for the company's customers, OpenID Connect; not employee SSO), Device risk (recognises browsers on sign-in pages and installs of the company's own iOS and Android app; its own SDK family, Touchque Device Risk), Safe Guard (Safe multisig wallet transactions run only after approvals signed on the approvers' phones), Mobile SDK (the company's own app approves).
+- Customer & developer identity (a company's own app and customers): the 2FA API (phone approval with number matching, passkeys, offline sign; SDKs for Node, PHP, Go, Python, Java, Ruby, .NET), Touchque Login (hosted sign-up and sign-in for the company's customers, OpenID Connect; not employee SSO), Device risk (recognises browsers on sign-in pages and installs of the company's own iOS and Android app; its own SDK family, Touchque Device Risk), Mobile SDK (the company's own app approves).
 Which tool:
 - The person's own facts (organization, role, features, keys, webhook, action types, Login tenant and apps): the server instructions already say; touchque_whoami if they are missing.
 - How-to or concept: touchque_search_docs (one call; Turkish questions work).

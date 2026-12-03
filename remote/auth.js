@@ -5,6 +5,8 @@
 // node:crypto only.
 
 const crypto = require("crypto");
+const { internalHeaders } = require("./config");
+const { createReplayCache } = require("./replay");
 
 class AuthError extends Error {
   constructor(code, message, status = 401) {
@@ -39,16 +41,14 @@ function thumbprint(jwk) {
   return crypto.createHash("sha256").update(JSON.stringify(members)).digest("base64url");
 }
 
-function createVerifier(config) {
+function createVerifier(config, { replay = createReplayCache(config) } = {}) {
   let keys = new Map(); // kid → KeyObject
   let fetchedAt = 0;
-  const seenProofs = new Map(); // DPoP jti → expiry
 
-  async function keyFor(kid) {
-    const fresh = Date.now() - fetchedAt < 600000;
-    if (keys.has(kid) && fresh) return keys.get(kid);
-    if (Date.now() - fetchedAt < 30000 && keys.size) return keys.get(kid) || null; // an unknown kid refetches at most every 30 s
-    const res = await fetch(config.jwksUri, { signal: AbortSignal.timeout(10000) });
+  const keysFresh = () => keys.size > 0 && Date.now() - fetchedAt < 600000;
+
+  async function loadKeys(timeoutMs = 10000) {
+    const res = await fetch(config.jwksUri, { headers: internalHeaders(config), signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) throw new AuthError("invalid_token", "The signing keys could not be read", 503);
     const body = await res.json();
     const next = new Map();
@@ -60,10 +60,16 @@ function createVerifier(config) {
     }
     keys = next;
     fetchedAt = Date.now();
+  }
+
+  async function keyFor(kid) {
+    if (keys.has(kid) && keysFresh()) return keys.get(kid);
+    if (Date.now() - fetchedAt < 30000 && keys.size) return keys.get(kid) || null; // an unknown kid refetches at most every 30 s
+    await loadKeys();
     return keys.get(kid) || null;
   }
 
-  function verifyDpop(req, token, jkt) {
+  async function verifyDpop(req, token, jkt) {
     const proof = req.headers.dpop;
     if (typeof proof !== "string" || !proof) throw new AuthError("invalid_token", "This token is bound to a DPoP key: send a DPoP proof");
     const { header, payload, data, sig } = decode(proof);
@@ -80,14 +86,18 @@ function createVerifier(config) {
     if (typeof payload.iat !== "number" || Math.abs(now - payload.iat) > 60) throw new AuthError("invalid_dpop_proof", "The DPoP proof is too old");
     if (payload.htm !== req.method || String(payload.htu || "").split("?")[0].replace(/\/+$/, "") !== config.resource) throw new AuthError("invalid_dpop_proof", "The DPoP proof is for another request");
     if (payload.ath !== crypto.createHash("sha256").update(token).digest("base64url")) throw new AuthError("invalid_dpop_proof", "The DPoP proof is for another token");
-    const ms = Date.now();
-    for (const [k, until] of seenProofs) if (until < ms) seenProofs.delete(k);
-    if (!payload.jti || seenProofs.has(payload.jti)) throw new AuthError("invalid_dpop_proof", "This DPoP proof was used already");
-    seenProofs.set(payload.jti, ms + 120000);
+    if (!payload.jti) throw new AuthError("invalid_dpop_proof", "This DPoP proof was used already");
+    let first;
+    try {
+      first = await replay.firstUse(payload.jti, 120);
+    } catch (err) {
+      throw new AuthError("temporarily_unavailable", "Try again shortly", err.status || 503);
+    }
+    if (!first) throw new AuthError("invalid_dpop_proof", "This DPoP proof was used already");
   }
 
   /** The request's token, verified: { token, claims, scopes }; throws AuthError. */
-  return async function verify(req) {
+  async function verify(req) {
     const m = /^(Bearer|DPoP)\s+([A-Za-z0-9._~+/=-]+)$/i.exec(req.headers.authorization || "");
     if (!m) throw new AuthError("missing_token", "Sign in with Touchque to use this server");
     const token = m[2];
@@ -101,10 +111,32 @@ function createVerifier(config) {
     const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
     if (claims.iss !== config.issuer || !aud.includes(config.resource)) throw new AuthError("invalid_token", "The access token is not valid for this server");
     if (claims.type !== "mcp" || !claims.sub || !claims.gid) throw new AuthError("invalid_token", "Not a Touchque MCP access token");
-    if (claims.cnf && claims.cnf.jkt) verifyDpop(req, token, claims.cnf.jkt);
+    if (claims.cnf && claims.cnf.jkt) await verifyDpop(req, token, claims.cnf.jkt);
     const scopes = String(claims.scope || "").split(" ").filter(Boolean);
     return { token, claims, scopes };
-  };
+  }
+
+  /**
+   * The light dependency check (/ready, /mcp-health): the SSO's signing keys
+   * read in the last 10 minutes (else read now) and the replay cache answering.
+   */
+  async function ready({ timeoutMs = 2000 } = {}) {
+    const checks = {};
+    const jwks = (async () => {
+      if (!keysFresh()) await loadKeys(timeoutMs);
+      if (!keys.size) throw new Error("no signing keys");
+    })().then(() => { checks.jwks = "ok"; }, () => { checks.jwks = "down"; });
+    let timer;
+    const cache = Promise.race([
+      replay.ping(),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), timeoutMs); }),
+    ]).then(() => { checks.redis = replay.kind === "redis" ? "ok" : "off"; }, () => { checks.redis = "down"; })
+      .finally(() => clearTimeout(timer));
+    await Promise.all([jwks, cache]);
+    return { ok: checks.jwks === "ok" && checks.redis !== "down", checks };
+  }
+
+  return Object.assign(verify, { ready, close: () => replay.close() });
 }
 
 /** The WWW-Authenticate header that sends an MCP client to sign in (RFC 9728 §5.1). */

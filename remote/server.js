@@ -9,9 +9,15 @@
 // types and static checks (index.js handlers, shared with the old stdio
 // server), and the slash commands (remote/prompts.js).
 //
-// Stateless: every POST builds a server for that request, so a restart or a
-// second instance loses nothing. The active organization of a connection is
-// kept per grant (remote/workspace.js).
+// Stateless: every POST builds a server for that request, so a restart loses
+// nothing a client cannot redo. The active organization of a connection, the
+// confirm tokens and pending changes are kept in this process (remote/workspace.js,
+// remote/tools.js): run one copy (DEPLOY-CONTAINERS.md).
+//
+// Probes (multi-server contract 2026-12-03): GET /health is liveness (200 while
+// the process runs); GET /ready and GET /mcp-health check the SSO's signing
+// keys and the DPoP replay cache, and turn 503 from the first SIGTERM / SIGINT,
+// after which requests in flight get SHUTDOWN_GRACE_MS before the server closes.
 
 const express = require("express");
 const { Server } = require("@modelcontextprotocol/sdk/server/index.js");
@@ -79,12 +85,43 @@ function buildServer(auth, config, instructions = ROUTING) {
   return server;
 }
 
-function createApp(config = loadConfig()) {
+function createApp(config = loadConfig(), { verify = null } = {}) {
   if (!config.secret || config.secret.length < 32) throw new Error("TOUCHQUE_MCP_SECRET (32+ characters, the same as the SSO's) is required");
-  const verify = createVerifier(config);
+  verify = verify || createVerifier(config);
+  const state = { draining: false, inFlight: 0 };
   const app = express();
+  app.locals.state = state;
+  app.locals.verify = verify;
   app.disable("x-powered-by");
-  app.set("trust proxy", "loopback");
+  app.set("trust proxy", config.trustProxy);
+
+  // Probes first, before anything that could refuse a plain request.
+  app.get("/health", (req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.json({ status: "ok", version: core.PACKAGE_VERSION });
+  });
+  const readiness = async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    if (state.draining) return res.status(503).json({ status: "draining", version: core.PACKAGE_VERSION });
+    const { ok, checks } = await verify.ready();
+    return res.status(ok ? 200 : 503).json({ status: ok ? "ok" : "not_ready", version: core.PACKAGE_VERSION, ...checks });
+  };
+  app.get("/ready", readiness);
+  app.get("/mcp-health", readiness);
+
+  // The requests being served, so a stop can wait for them.
+  app.use((req, res, next) => {
+    state.inFlight += 1;
+    let done = false;
+    const end = () => {
+      if (done) return;
+      done = true;
+      state.inFlight -= 1;
+    };
+    res.on("finish", end);
+    res.on("close", end);
+    next();
+  });
 
   // Browser-based MCP clients (an inspector) call with a bearer token, never cookies.
   app.use((req, res, next) => {
@@ -112,8 +149,6 @@ function createApp(config = loadConfig()) {
   const mcpPath = new URL(config.resource).pathname;
   app.get(`/.well-known/oauth-protected-resource${mcpPath}`, prm);
   app.get("/.well-known/oauth-protected-resource", prm);
-
-  app.get("/mcp-health", (req, res) => res.json({ status: "ok", version: core.PACKAGE_VERSION }));
 
   const unauthorized = (res, err) => {
     res.set("WWW-Authenticate", challenge(config, err));
@@ -162,13 +197,54 @@ function createApp(config = loadConfig()) {
   return app;
 }
 
-if (require.main === module) {
-  const config = loadConfig();
-  createApp(config).listen(config.port, config.host, () => {
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Listens, and stops gracefully on SIGTERM / SIGINT: not ready at once, the
+ * requests in flight get config.shutdownGraceMs, then the server and the
+ * replay cache close and the process exits 0. A second signal exits 1.
+ */
+function serve(config = loadConfig(), { exit = (code) => process.exit(code), on = (signal, fn) => process.on(signal, fn), log = console, pollMs = 100, onListening = () => {} } = {}) {
+  const app = createApp(config);
+  const { state, verify } = app.locals;
+  const server = app.listen(config.port, config.host, () => {
     // Build the docs index now, so the first question does not wait for it.
-    require("./docsSearch").search(config.docsUrl, "touchque").catch((err) => console.error("docs index:", err.message));
-    console.error(`Touchque MCP ${core.PACKAGE_VERSION} on http://${config.host}:${config.port}${new URL(config.resource).pathname} (resource ${config.resource}, issuer ${config.issuer})`);
+    require("./docsSearch").search(config.docsUrl, "touchque").catch((err) => log.error("docs index:", err.message));
+    log.error(`Touchque MCP ${core.PACKAGE_VERSION} on http://${config.host}:${config.port}${new URL(config.resource).pathname} (resource ${config.resource}, issuer ${config.issuer})`);
+    if (config.publicFallbacks.length) log.error(`${config.publicFallbacks.join(", ")} not set: calling the public address; set the internal one`);
+    onListening(server);
   });
+  // Longer than the Google load balancer's 600 s keep-alive.
+  server.keepAliveTimeout = 620 * 1000;
+  server.headersTimeout = 625 * 1000;
+
+  let stopping = null;
+  async function stop(signal) {
+    state.draining = true;
+    log.error(`${signal}: not ready any more; ${state.inFlight} request(s) in flight, waiting up to ${config.shutdownGraceMs} ms`);
+    const until = Date.now() + config.shutdownGraceMs;
+    while (state.inFlight > 0 && Date.now() < until) await sleep(pollMs);
+    await new Promise((resolve) => {
+      server.close(() => resolve());
+      server.closeIdleConnections?.();
+      setTimeout(() => { server.closeAllConnections?.(); resolve(); }, 5000).unref();
+    });
+    await Promise.race([verify.close().catch(() => {}), sleep(5000)]);
+    log.error("stopped");
+    exit(0);
+  }
+  for (const signal of ["SIGTERM", "SIGINT"]) {
+    on(signal, () => {
+      if (stopping) {
+        exit(1);
+        return;
+      }
+      stopping = stop(signal).catch(() => exit(1));
+    });
+  }
+  return { app, server, stop: (signal = "SIGTERM") => (stopping = stopping || stop(signal)) };
 }
 
-module.exports = { createApp, buildServer, instructionsFor, ROUTING };
+if (require.main === module) serve();
+
+module.exports = { createApp, serve, buildServer, instructionsFor, ROUTING };

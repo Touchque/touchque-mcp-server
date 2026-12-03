@@ -179,6 +179,9 @@ TOUCHQUE_MCP_SECRET=… npm start      # 127.0.0.1:5010/mcp
 | `TOUCHQUE_DASHBOARD_API` | `https://dashboard.touchque.com` | The dashboard backend (`/v1`) |
 | `TOUCHQUE_MCP_SECRET` | (required) | 32+ characters, the same value as the SSO's `TOUCHQUE_MCP_SECRET` |
 | `PORT`, `HOST` | `5010`, `127.0.0.1` | |
+| `TOUCHQUE_MCP_ISSUER`, `TOUCHQUE_JWKS_URI` | `<sso>/mcp`, `<sso>/.well-known/jwks.json` | Name the public issuer when `TOUCHQUE_SSO_URL` is an internal address |
+| `REDIS_URL` | (none: in memory) | The DPoP replay cache, shared; 503 while Redis is down |
+| `TQ_INTERNAL_TOKEN`, `TRUST_PROXY`, `SHUTDOWN_GRACE_MS` | none, `loopback`, `20000` | See DEPLOY-CONTAINERS.md |
 
 Outside production the defaults are the local stack (`localhost:5002`,
 `:5003`, resource `http://localhost:5010/mcp`; set `MCP_ALLOW_LOCAL_CLIENTS=true`

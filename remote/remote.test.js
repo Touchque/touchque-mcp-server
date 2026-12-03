@@ -869,3 +869,160 @@ test("action type stats: method none reads as the dashboard words it", async () 
   assert.match(out, /- not recorded \(unanswered, or rejected on the phone\): 2 requests/);
   assert.match(out, /- device: 1 requests/);
 });
+
+// ── multi-server contract 2026-12-03 ───────────────────────────────────────
+const { createReplayCache, retryDelay } = require("./replay");
+const { internalHeaders } = require("./config");
+const { serve } = require("./server");
+
+test("config: HOST stays 127.0.0.1 unless set, TRUST_PROXY as Express takes it, upstreams from env", () => {
+  const dev = loadConfig({});
+  assert.equal(dev.host, "127.0.0.1");
+  assert.equal(dev.trustProxy, "loopback");
+  assert.equal(dev.redisUrl, "");
+  assert.equal(dev.shutdownGraceMs, 20000);
+  assert.deepEqual(dev.publicFallbacks, []);
+  assert.deepEqual(internalHeaders(dev), {});
+  assert.equal(loadConfig({ HOST: "0.0.0.0" }).host, "0.0.0.0");
+  for (const v of ["true", "false", " "]) assert.equal(loadConfig({ TRUST_PROXY: v }).trustProxy, "loopback");
+  assert.deepEqual(loadConfig({ TRUST_PROXY: "loopback, uniquelocal" }).trustProxy, ["loopback", "uniquelocal"]);
+  assert.equal(loadConfig({ SHUTDOWN_GRACE_MS: "25000" }).shutdownGraceMs, 25000);
+  assert.deepEqual(internalHeaders(loadConfig({ TQ_INTERNAL_TOKEN: "t".repeat(43) })), { "x-tq-internal-token": "t".repeat(43) });
+
+  // Production: unset upstreams fall back to the public addresses and are named.
+  const prod = loadConfig({ NODE_ENV: "production" });
+  assert.deepEqual(prod.publicFallbacks, ["TOUCHQUE_SSO_URL", "TOUCHQUE_DASHBOARD_API"]);
+  assert.equal(prod.issuer, "https://sso.touchque.com/mcp");
+  // An internal SSO address needs the public issuer named.
+  assert.throws(() => loadConfig({ NODE_ENV: "production", TOUCHQUE_SSO_URL: "http://sso:5002" }), /TOUCHQUE_MCP_ISSUER/);
+  const internal = loadConfig({
+    NODE_ENV: "production", TOUCHQUE_SSO_URL: "http://sso:5002", TOUCHQUE_MCP_ISSUER: "https://sso.touchque.com/mcp", TOUCHQUE_DASHBOARD_API: "http://dashboard:5003",
+  });
+  assert.deepEqual(internal.publicFallbacks, []);
+  assert.equal(internal.issuer, "https://sso.touchque.com/mcp");
+  assert.equal(internal.jwksUri, "http://sso:5002/.well-known/jwks.json");
+  assert.equal(internal.resource, "https://api.touchque.com/mcp");
+});
+
+test("DPoP replay cache: memory without REDIS_URL; with it, Redis SET NX EX and 503 while Redis is down", async () => {
+  const mem = createReplayCache(loadConfig({}));
+  assert.equal(mem.kind, "memory");
+  assert.equal(await mem.firstUse("j1", 120), true);
+  assert.equal(await mem.firstUse("j1", 120), false);
+
+  const calls = [];
+  let down = false;
+  class FakeRedis {
+    constructor(url, options) { this.url = url; this.options = options; this.status = "ready"; this.keys = new Set(); FakeRedis.last = this; }
+    on() { return this; }
+    async set(...args) {
+      calls.push(args);
+      if (down) throw new Error("connect ECONNREFUSED");
+      if (this.keys.has(args[0])) return null;
+      this.keys.add(args[0]);
+      return "OK";
+    }
+    async ping() { return "PONG"; }
+    async quit() {}
+  }
+  const log = { error: () => {} };
+  const shared = createReplayCache(loadConfig({ REDIS_URL: "redis://db.tq.internal:6379/3" }), { Redis: FakeRedis, log });
+  assert.equal(shared.kind, "redis");
+  assert.equal(FakeRedis.last.url, "redis://db.tq.internal:6379/3");
+  assert.equal(FakeRedis.last.options.retryStrategy, retryDelay);
+  assert.deepEqual([1, 10, 25, 1000].map(retryDelay), [200, 2000, 5000, 5000]);
+  assert.equal(await shared.firstUse("j1", 120), true);
+  assert.equal(await shared.firstUse("j1", 120), false);
+  assert.match(calls[0][0], /^mcp:dpop:[A-Za-z0-9_-]{43}$/);
+  assert.deepEqual(calls[0].slice(1), ["1", "EX", 120, "NX"]);
+  down = true;
+  await assert.rejects(shared.firstUse("j2", 120), (err) => err.status === 503);
+  // Twice: never remembered in memory instead.
+  await assert.rejects(shared.firstUse("j2", 120), (err) => err.status === 503);
+});
+
+test("a DPoP proof is refused with 503 while the shared replay cache is down", async () => {
+  const iss = issuer();
+  await new Promise((r) => iss.srv.listen(0, r));
+  const config = loadConfig({ TOUCHQUE_MCP_RESOURCE: "https://api.example.com/mcp", TOUCHQUE_MCP_ISSUER: "https://sso.example.com/mcp", TOUCHQUE_JWKS_URI: `http://localhost:${iss.srv.address().port}/jwks` });
+  const replay = { kind: "redis", firstUse: async () => { throw Object.assign(new Error("down"), { status: 503 }); }, ping: async () => "PONG", close: async () => {} };
+  const verify = createVerifier(config, { replay });
+  const now = Math.floor(Date.now() / 1000);
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const pub = publicKey.export({ format: "jwk" });
+  const bound = iss.sign({ iss: config.issuer, aud: config.resource, sub: "u1", gid: "g1", type: "mcp", iat: now, exp: now + 600, cnf: { jkt: thumbprint(pub) } });
+  const h = Buffer.from(JSON.stringify({ typ: "dpop+jwt", alg: "ES256", jwk: pub })).toString("base64url");
+  const p = Buffer.from(JSON.stringify({ htm: "POST", htu: config.resource, iat: now, jti: crypto.randomUUID(), ath: crypto.createHash("sha256").update(bound).digest("base64url") })).toString("base64url");
+  const proof = `${h}.${p}.${crypto.sign("SHA256", Buffer.from(`${h}.${p}`), { key: privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url")}`;
+  try {
+    await assert.rejects(verify({ method: "POST", headers: { authorization: `DPoP ${bound}`, dpop: proof } }), (err) => err.status === 503 && err.code === "temporarily_unavailable");
+  } finally {
+    iss.srv.close();
+  }
+});
+
+test("probes, the internal token on the JWKS call, and a graceful stop", async () => {
+  const seen = [];
+  const jwks = http.createServer((req, res) => {
+    seen.push(req.headers["x-tq-internal-token"]);
+    if (jwks.down) { res.writeHead(502); return res.end(); }
+    const { publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 1024 });
+    res.writeHead(200, { "content-type": "application/json" });
+    return res.end(JSON.stringify({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "k1" }] }));
+  });
+  await new Promise((r) => jwks.listen(0, r));
+  const config = loadConfig({
+    PORT: "0", TOUCHQUE_MCP_SECRET: "s".repeat(40), TQ_INTERNAL_TOKEN: "t".repeat(43), SHUTDOWN_GRACE_MS: "2000",
+    TOUCHQUE_MCP_RESOURCE: "https://api.example.com/mcp", TOUCHQUE_SSO_URL: "https://sso.example.com", TOUCHQUE_JWKS_URI: `http://localhost:${jwks.address().port}/jwks`,
+  });
+  const handlers = {};
+  let exited = null;
+  const log = { error: () => {} };
+  let app;
+  const listening = new Promise((resolve) => {
+    ({ app } = serve(config, { exit: (code) => { exited = code; }, on: (s, fn) => { handlers[s] = fn; }, log, pollMs: 5, onListening: resolve }));
+  });
+  const server = await listening;
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    assert.equal(server.keepAliveTimeout, 620000);
+    assert.equal(server.headersTimeout, 625000);
+    assert.deepEqual(await (await fetch(`${base}/health`)).json(), { status: "ok", version: require("../index.js").PACKAGE_VERSION });
+    const ready = await fetch(`${base}/ready`);
+    assert.equal(ready.status, 200);
+    assert.deepEqual({ ...(await ready.json()), version: undefined }, { status: "ok", version: undefined, jwks: "ok", redis: "off" });
+    assert.equal((await fetch(`${base}/mcp-health`)).status, 200);
+    assert.equal(seen[0], "t".repeat(43));
+
+    // SIGTERM with a request in flight: not ready at once and still serving; once it ends, exit 0.
+    app.locals.state.inFlight = 1;
+    handlers.SIGTERM();
+    const draining = await fetch(`${base}/mcp-health`);
+    assert.equal(draining.status, 503);
+    assert.equal((await draining.json()).status, "draining");
+    assert.equal((await fetch(`${base}/health`)).status, 200);
+    assert.equal(exited, null);
+    app.locals.state.inFlight = 0;
+    for (let i = 0; i < 200 && exited === null; i += 1) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(exited, 0);
+  } finally {
+    server.close();
+    jwks.close();
+  }
+});
+
+test("/ready is 503 when the SSO's keys cannot be read", async () => {
+  const jwks = http.createServer((req, res) => { res.writeHead(502); res.end(); });
+  await new Promise((r) => jwks.listen(0, r));
+  const app = createApp(loadConfig({ TOUCHQUE_MCP_SECRET: "s".repeat(40), TOUCHQUE_JWKS_URI: `http://localhost:${jwks.address().port}/jwks` }));
+  const srv = app.listen(0);
+  try {
+    const res = await fetch(`http://localhost:${srv.address().port}/ready`);
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).jwks, "down");
+    assert.equal((await fetch(`http://localhost:${srv.address().port}/health`)).status, 200);
+  } finally {
+    srv.close();
+    jwks.close();
+  }
+});

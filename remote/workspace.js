@@ -7,6 +7,8 @@
 // routes only (touchque-dashboard-backend middleware/authenticateToken.js).
 // The SSO checks the membership, the role and the features again each time.
 
+const { internalHeaders } = require("./config");
+
 class WorkspaceError extends Error {
   constructor(status, code, message, body) {
     super(message);
@@ -41,7 +43,7 @@ function createWorkspace(config, auth) {
   async function postSso(path, body) {
     const res = await fetch(`${config.sso}${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-touchque-mcp-secret": config.secret, "user-agent": "touchque-mcp-remote" },
+      headers: { "content-type": "application/json", "x-touchque-mcp-secret": config.secret, "user-agent": "touchque-mcp-remote", ...internalHeaders(config) },
       body: JSON.stringify({ subject_token: token, ...body }),
       signal: AbortSignal.timeout(15000),
     });
@@ -75,6 +77,7 @@ function createWorkspace(config, auth) {
       headers: {
         authorization: `Bearer ${ctx.dashboard_token}`,
         "user-agent": "touchque-mcp-remote",
+        ...internalHeaders(config),
         ...(body !== undefined && { "content-type": "application/json" }),
       },
       ...(body !== undefined && { body: JSON.stringify(body) }),

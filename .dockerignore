@@ -1,0 +1,22 @@
+# Never in the image: secrets, local state, tests and tooling.
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*_key
+**/*.log
+**/node_modules
+coverage
+.nyc_output
+.git
+.github
+.gitignore
+**/.DS_Store
+Dockerfile
+.dockerignore
+.mcpbignore
+**/*.test.js
+scripts
+*.mcpb
+manifest.json
+DEPLOY-CONTAINERS.md

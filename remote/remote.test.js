@@ -1067,5 +1067,11 @@ test("4.8.2: an active service key is the organization's key; a personal-only se
   assert.match(tools41.snapshotText(await none.context(), s2, { canWrite: true }), /Service keys: could not be read\./);
   const gen = (await callTool("touchque_generate_integration", { feature: "phone_approval", language: "node", framework: "express", action: "SEND_MONEY" }, none, {}, loadConfig({}))).content[0].text;
   assert.match(gen, /For a production server use a service key/);
-  assert.match(TOOLS.find((t) => t.name === "touchque_create_api_key").description, /personal key.*service key/);
+  assert.match(TOOLS.find((t) => t.name === "touchque_create_api_key").description, /personal API key.*service keys/);
+  // No tool description names another tool or tells the model what to do (directory rule).
+  for (const t of TOOLS) {
+    const others = (t.description.match(/\b(touchque_[a-z_]+|get_touchque_docs|get_sdk_types)\b/g) || []).filter((n) => n !== t.name);
+    assert.deepEqual(others, [], `${t.name} names ${others}`);
+    assert.doesNotMatch(t.description, /\b(tell (the person|them)|ask the person|call it only|then edit|never into the chat|suggest)\b/i, t.name);
+  }
 });

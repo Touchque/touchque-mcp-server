@@ -82,7 +82,7 @@ const STAT_FILTER_DESC = "comma-separated list";
 const TOOLS = [
   {
     name: "touchque_whoami",
-    description: "The signed-in person's Touchque facts: organization, role, every feature ON/OFF, API key, webhook, action types, Touchque Login tenant and apps, other organizations. Usually already in the server instructions: call it only if they are missing or out of date. detail: true adds what each feature includes.",
+    description: "The signed-in person's Touchque facts: organization, role, every feature ON/OFF, API key, webhook, action types, Touchque Login tenant and apps, other organizations. The server instructions carry the same facts as of connection time; this returns the current ones. detail: true adds what each feature includes.",
     inputSchema: { type: "object", properties: { detail: { type: "boolean" } } },
     annotations: { readOnlyHint: true, title: "My Touchque account" },
   },
@@ -112,7 +112,7 @@ const TOOLS = [
   },
   {
     name: "touchque_generate_integration",
-    description: "What to write for one feature in one language: the SDK's own README sections (the real API), this workspace's values, what is missing first (e.g. the action type), and the steps. Refuses a feature that is OFF. mobile_sdk (the company's own app approves) takes platform instead of language. Then edit the files yourself and run touchque_check_integration.",
+    description: "What to write for one feature in one language: the SDK's own README sections (the real API), this workspace's values, what is missing first (e.g. the action type), and the steps. Refuses a feature that is OFF. mobile_sdk (the company's own app approves) takes platform instead of language. It returns guidance only and changes no file.",
     inputSchema: {
       type: "object",
       properties: { feature: { type: "string", enum: INTEGRATION_NAMES }, language: { type: "string", enum: LANGS, description: "The backend language" }, framework: { type: "string", description: "Backend framework (express, nextjs, laravel, flask…); add the frontend as frontend" }, frontend: { type: "string", enum: ["react", "vue", "web", "plain", "none"], description: "The app's frontend: plain = pages without a bundler" }, mode: { type: "string", enum: ["step_up", "sign_in"], description: "passkeys: sign_in (passkey sign-in, no action type) or step_up (a passkey approves an action)" }, action: { type: "string", description: "The action type to protect, e.g. SEND_MONEY" }, platform: { type: "string", enum: MOBILE_PLATFORMS, description: "mobile_sdk: the app's platform" } },
@@ -134,7 +134,7 @@ const TOOLS = [
   },
   {
     name: "touchque_define_action_type",
-    description: "Creates an action type (e.g. SEND_MONEY) in the organization: owners and admins, needs touchque:write. category (optional) groups it in the statistics. Without confirm it only says what will happen and gives a confirmToken; ask the person, then call with confirm: true and that confirmToken.",
+    description: "Creates an action type (e.g. SEND_MONEY) in the organization: owners and admins, needs touchque:write. category (optional) groups it in the statistics. Without confirm it changes nothing and returns what would happen and a confirmToken; with confirm: true and that confirmToken it creates the type.",
     inputSchema: { type: "object", properties: { type: { type: "string", description: "Letters, digits and _ . : - (max 64), e.g. SEND_MONEY" }, name: { type: "string", description: "Shown on the phone, e.g. Send money" }, critical: { type: "boolean" }, category: { type: "string", enum: ACTION_CATEGORIES, description: "Optional: groups the action type in the statistics" }, ...CONFIRM }, required: ["type"] },
     annotations: { readOnlyHint: false, destructiveHint: false, title: "Define action type" },
   },
@@ -158,25 +158,25 @@ const TOOLS = [
   },
   {
     name: "touchque_create_api_key",
-    description: "Creates an API key (owners and admins; refused when the person already has an active key: rotate that in the dashboard). Needs touchque:write. Without confirm it only asks and gives a confirmToken; then confirm: true with it. The phone approves it (tell the person the number), then touchque_wait. The secret shows once: write it to the server's .env, never into the chat. This makes a personal key, which stops working when the person leaves the organization; for production servers suggest a service key instead (the dashboard → Customers → 2FA API → API keys → Service keys; this server cannot make one).",
+    description: "Creates a personal API key (owners and admins; refused when the person already has an active key, which is rotated in the dashboard). Needs touchque:write. Without confirm it changes nothing and returns a confirmToken; with confirm: true and that token, Touchque asks the person's phone and the result gives the number shown there. The secret is returned once. A personal key stops working when the person leaves the organization; organization-owned service keys are made in the dashboard (Customers → 2FA API → API keys → Service keys), not here.",
     inputSchema: { type: "object", properties: { name: STR, expiresInDays: { type: "integer", minimum: 1, maximum: 730 }, ...CONFIRM }, required: ["name"] },
     annotations: { readOnlyHint: false, destructiveHint: false, title: "Create API key" },
   },
   {
     name: "touchque_add_redirect_uri",
-    description: "Adds a redirect URI to a Touchque Login app (needs touchque:write and Touchque Login ON). Without confirm it only asks and gives a confirmToken; then confirm: true with it.",
+    description: "Adds a redirect URI to a Touchque Login app (needs touchque:write and Touchque Login ON). Without confirm it changes nothing and returns a confirmToken; with confirm: true and that token, Touchque asks the person's phone and then adds the URI.",
     inputSchema: { type: "object", properties: { clientId: STR, redirectUri: STR, ...CONFIRM }, required: ["clientId", "redirectUri"] },
     annotations: { readOnlyHint: false, destructiveHint: false, title: "Add redirect URI" },
   },
   {
     name: "touchque_send_test_approval",
-    description: "Sends a test approval to the person's OWN Touchque app, only when they ask. Without confirm it only asks and gives a confirmToken; then confirm: true with it; tell them the number, then touchque_wait.",
+    description: "Sends a test approval to the person's own Touchque app. Without confirm it changes nothing and returns a confirmToken; with confirm: true and that token it sends the approval and returns the number shown on the phone and an id for its result.",
     inputSchema: { type: "object", properties: { ...CONFIRM } },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true, title: "Test approval on my phone" },
   },
   {
     name: "touchque_wait",
-    description: "The result of something waiting for the person's phone: a change (create_api_key, add_redirect_uri) or a test approval. Waits up to 25 s.",
+    description: "The result of a request waiting for the person's phone (a new API key, a new redirect URI or a test approval), by its id. Waits up to 25 s.",
     inputSchema: { type: "object", properties: { id: STR }, required: ["id"] },
     annotations: { readOnlyHint: true, title: "Wait for the phone" },
   },
@@ -194,7 +194,7 @@ const TOOLS = [
   },
   {
     name: "touchque_help",
-    description: "What Touchque is and which tool answers what. Only needed when the server instructions are not shown.",
+    description: "What Touchque is and which tool answers what: the same overview the server instructions give.",
     inputSchema: { type: "object", properties: {} },
     annotations: { readOnlyHint: true, title: "Touchque help" },
   },
@@ -955,7 +955,7 @@ async function call(name, args, ws, core, config) {
       const label = `Create API key "${String(args.name).slice(0, 60)}" in ${ctx.organization.name}`;
       const setup = await workspaceSetup(ws, ctx).catch(() => null);
       if (setup && setup.apiKeys.youHaveAnActiveKey) return fail(`The person already has an active key here (${(setup.apiKeys.keys || []).filter((k) => k.mine && k.status === "ACTIVE").map((k) => k.keyId).join(", ")}). One active key per person: rotate or revoke it in the dashboard (2FA API → API keys). For a production server, a service key there is better: it belongs to the organization.`);
-      if (!confirmed(ws, name, args)) return askFirst(ws, name, args, `${label}. Owners and admins only; Touchque asks ${clean(ctx.user.email)}'s phone, as the dashboard does.`);
+      if (!confirmed(ws, name, args)) return askFirst(ws, name, args, `${label}. Owners and admins only; Touchque asks ${clean(ctx.user.email)}'s phone, as the dashboard does. This is a personal key: it stops working when its creator leaves the organization. For a production server, a service key (dashboard → Customers → 2FA API → API keys → Service keys) belongs to the organization.`);
       const r = await startChange(ws, label, "POST", "/v1/credentials", { name: String(args.name).slice(0, 60), ...(args.expiresInDays && { expiresInDays: args.expiresInDays }) });
       return r.done ? changeResult(label, r.done, ws) : text(waitingText(label, r));
     }

@@ -14,6 +14,9 @@ Follows the 2026.12.04.2 release (LOGIN built in, service keys, per-organization
   Where no key is active, the advice is a service key for production and touchque_create_api_key (personal) while
   developing. touchque_create_api_key says its key stops when its creator leaves.
 - The auth errors explain the 403 for a key whose creator left the organization.
+- Tool descriptions only say what each tool does: no other tool's name and no instruction to the model
+  (Claude directory rule). The confirm flow, the phone number and the wait stay in the server instructions; the
+  service-key note moved into create_api_key's confirmation text. A test keeps descriptions that way.
 
 ## 4.8.1 (2026-12-01)
 

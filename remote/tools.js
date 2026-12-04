@@ -158,7 +158,7 @@ const TOOLS = [
   },
   {
     name: "touchque_create_api_key",
-    description: "Creates an API key (owners and admins; refused when the person already has an active key: rotate that in the dashboard). Needs touchque:write. Without confirm it only asks and gives a confirmToken; then confirm: true with it. The phone approves it (tell the person the number), then touchque_wait. The secret shows once: write it to the server's .env, never into the chat.",
+    description: "Creates an API key (owners and admins; refused when the person already has an active key: rotate that in the dashboard). Needs touchque:write. Without confirm it only asks and gives a confirmToken; then confirm: true with it. The phone approves it (tell the person the number), then touchque_wait. The secret shows once: write it to the server's .env, never into the chat. This makes a personal key, which stops working when the person leaves the organization; for production servers suggest a service key instead (the dashboard → Customers → 2FA API → API keys → Service keys; this server cannot make one).",
     inputSchema: { type: "object", properties: { name: STR, expiresInDays: { type: "integer", minimum: 1, maximum: 730 }, ...CONFIRM }, required: ["name"] },
     annotations: { readOnlyHint: false, destructiveHint: false, title: "Create API key" },
   },
@@ -211,6 +211,14 @@ function featureRows(ctx) {
   }));
 }
 const isOn = (ctx, id) => featureRows(ctx).some((f) => f.id === id && f.on);
+// Keys owned by the organization (credentials.kind = service): a production server keeps signing in its users after the
+// member who made the key leaves. The dashboard makes them; this server only lists them.
+const SERVICE_KEY_WHERE = "Service keys belong to the organization, not to a person, so production servers keep working when a member leaves. Owners and admins create them in the dashboard → Customers → 2FA API → API keys → Service keys (the phone approves).";
+const SERVICE_KEY_SHORT = "Organization-owned, for production servers (dashboard → 2FA API → API keys).";
+const LOGIN_BUILT_IN = "LOGIN is built in: Touchque creates it in the workspace on the first sign-in request, so it needs no setup";
+const activeOf = (part) => (part && Array.isArray(part.keys) ? part.keys.filter((k) => k.status === "ACTIVE") : []);
+const hasActiveKey = (setup) => activeOf(setup.apiKeys).length > 0 || activeOf(setup.serviceKeys).length > 0;
+const NO_KEY_FOR_BACKEND = "No active API key for the backend. For a production server use a service key (owners and admins: dashboard → Customers → 2FA API → API keys → Service keys); while developing, touchque_create_api_key makes a personal one (owners and admins). Then TQ_API_KEY / TQ_API_SECRET in the backend's .env (never in the app).";
 const types0 = (setup) => { const t = Array.isArray(setup.actionTypes) ? setup.actionTypes.map((x) => x.type) : []; return t.length <= 12 ? t : `${t.length} (look one up: touchque_workspace_setup actionType)`; };
 
 // The setup, read once a minute per connection and organization (initialize and whoami share it).
@@ -220,9 +228,10 @@ async function workspaceSetup(ws, ctx, { fresh = false } = {}) {
   const key = `${ws.claims.gid}:${ctx.organization.id}`;
   const hit = setups.get(key);
   if (!fresh && hit && hit.until > Date.now()) return hit.value;
-  const [keys, webhook, types, passkey, tenant] = await Promise.all([
+  const [keys, webhook, types, passkey, tenant, svc] = await Promise.all([
     ws.tryDash("/v1/credentials"), ws.tryDash("/v1/webhook"), ws.tryDash("/v1/action-types"), ws.tryDash("/v1/passkey-domain"),
     isOn(ctx, "ciam") ? ws.tryDash("/v1/identity/tenant") : Promise.resolve({ data: null, error: { code: "feature_off" } }),
+    ws.tryDash("/v1/service-keys"),
   ]);
   const apps = tenant.data ? await ws.tryDash("/v1/identity/clients") : null;
   const out = {
@@ -236,6 +245,11 @@ async function workspaceSetup(ws, ctx, { fresh = false } = {}) {
       })),
       note: "A secret is shown only when the key is made. Lost it? Rotate the key in the dashboard (2FA API → API keys); each person has one active key per organization.",
     } : { error: keys.error },
+    serviceKeys: svc.data && Array.isArray(svc.data.serviceKeys) ? {
+      youMayManage: svc.data.viewer?.canManage ?? null,
+      keys: (svc.data.serviceKeys || []).map((k) => ({ name: k.name, keyId: k.keyId, status: k.status, createdBy: k.createdBy?.email || null, lastUsed: k.lastUsedAt || "never" })),
+      note: SERVICE_KEY_WHERE,
+    } : { error: svc.error || { code: "unreadable", message: "could not be read" } },
     webhook: webhook.data ? { url: webhook.data.callbackUrl || null, allowedDomain: webhook.data.allowedCallbackDomain || null, recentDeliveries: (webhook.data.recentDeliveries || []).slice(0, 5).map((d) => ({ statusCode: d.statusCode, at: d.createdAt, note: d.note })) } : { error: webhook.error },
     actionTypes: types.data ? (types.data.actionTypes || []).map((t) => ({ type: t.type || t.key || t.name, name: t.name || t.displayName, critical: t.critical, active: t.active ?? t.isActive ?? null, category: t.category ?? null })) : { error: types.error },
     passkey: passkey.data ? { rpId: passkey.data.rpId || null, origins: passkey.data.origins || [], configured: Boolean(passkey.data.configured) } : { error: passkey.error },
@@ -245,9 +259,9 @@ async function workspaceSetup(ws, ctx, { fresh = false } = {}) {
     } : tenant.error?.code === "not_enabled" ? { on: true, tenant: null, note: "Touchque Login is ON but not set up: dashboard → Customer identity → Login setup" } : { on: true, unreadable: true, note: `could not be read (${tenant.error?.code || "error"})` },
   };
   const missing = [];
-  if (out.apiKeys.keys && !out.apiKeys.keys.some((k) => k.status === "ACTIVE")) missing.push("No active API key (touchque_create_api_key, owners and admins).");
+  if (out.apiKeys.keys && !hasActiveKey(out)) missing.push("No active API key: a service key for production (dashboard → Customers → 2FA API → API keys → Service keys), or touchque_create_api_key for a personal one (owners and admins).");
   if (out.webhook && !out.webhook.error && !out.webhook.url) missing.push("No webhook URL (optional; set it in the dashboard → 2FA API → Webhooks).");
-  if (Array.isArray(out.actionTypes) && !out.actionTypes.length) missing.push("No action types yet (touchque_define_action_type, the dashboard, or the SDK at startup).");
+  if (Array.isArray(out.actionTypes) && !out.actionTypes.length) missing.push(`No action types yet. ${LOGIN_BUILT_IN}; define any other (e.g. SEND_MONEY) with touchque_define_action_type, the dashboard, or the SDK at startup.`);
   if (out.login.on && !out.login.slug && !out.login.unreadable) missing.push("Touchque Login is ON but has no tenant yet.");
   if (Array.isArray(out.login.apps)) {
     if (!out.login.apps.length) missing.push("Touchque Login has no app yet (dashboard → Customer identity → Login setup → Apps).");
@@ -279,8 +293,12 @@ function snapshotText(ctx, setup, ws, { detail = false } = {}) {
     if (setup.apiKeys.error) lines.push("API keys: could not be read.");
     else {
       const active = (setup.apiKeys.keys || []).filter((k) => k.status === "ACTIVE");
-      lines.push(`API keys (active): ${active.length ? active.map((k) => `${clean(k.keyId, 40)} "${clean(k.name, 60)}"${k.mine ? " (theirs)" : ` (by ${clean(k.createdBy)})`}, last used ${k.lastUsed}`).join("; ") : "none"}. Secrets show only when a key is made; a lost one is rotated in the dashboard → 2FA API → API keys; a person cannot create another key while one of theirs is active in this organization (rotate it instead).`);
+      lines.push(`API keys (active, personal): ${active.length ? active.map((k) => `${clean(k.keyId, 40)} "${clean(k.name, 60)}"${k.mine ? " (theirs)" : ` (by ${clean(k.createdBy)})`}${k.creatorStillMember === false ? " (its creator left: refused)" : ""}, last used ${k.lastUsed}`).join("; ") : "none"}. A personal key stops when its creator leaves. Secrets show only when a key is made; a lost one is rotated in the dashboard → 2FA API → API keys; a person cannot create another key while one of theirs is active in this organization (rotate it instead).`);
     }
+    if (setup.serviceKeys && !setup.serviceKeys.error) {
+      const svcActive = activeOf(setup.serviceKeys);
+      lines.push(`Service keys (active): ${svcActive.length ? svcActive.map((k) => `${clean(k.keyId, 40)} "${clean(k.name, 60)}", last used ${k.lastUsed}`).join("; ") : "none"}. ${SERVICE_KEY_SHORT}`);
+    } else lines.push("Service keys: could not be read.");
     if (setup.webhook.error) lines.push("Webhook: could not be read.");
     else {
       const url = setup.webhook.url ? clean(setup.webhook.url, 200) : null;
@@ -288,7 +306,7 @@ function snapshotText(ctx, setup, ws, { detail = false } = {}) {
     }
     if (Array.isArray(setup.actionTypes)) {
       const names = setup.actionTypes.map((t) => `${clean(t.type, 64)}${t.active === false ? " (off)" : ""}`);
-      lines.push(`Action types: ${!names.length ? "none yet (a guard like requireTouchque('X') fails until X is defined: touchque_define_action_type, or dashboard → 2FA API → Action types)" : names.length <= 12 ? names.join(", ") : `${names.length}, e.g. ${names.slice(0, 10).join(", ")} (one: touchque_workspace_setup actionType)`}.`);
+      lines.push(`Action types: ${!names.length ? `none yet (LOGIN needs no setup; any other type fails until defined: touchque_define_action_type, or dashboard → 2FA API → Action types)` : names.length <= 12 ? names.join(", ") : `${names.length}, e.g. ${names.slice(0, 10).join(", ")} (one: touchque_workspace_setup actionType)`}.`);
     } else lines.push("Action types: could not be read.");
     if (setup.passkey && !setup.passkey.error) lines.push(`Passkey domain: ${setup.passkey.rpId ? clean(setup.passkey.rpId) : "not set (passkeys use Touchque's domain)"}; set in the dashboard → 2FA API → App user policy.`);
     if (setup.login.on && setup.login.slug) {
@@ -469,9 +487,9 @@ async function checkIntegration(ws, args, core) {
   const warn = (label) => lines.push(`⚠️ ${label}`);
   const feature = args.feature || null;
 
-  const activeKeys = (setup.apiKeys.keys || []).filter((k) => k.status === "ACTIVE");
+  const activeKeys = [...activeOf(setup.apiKeys), ...activeOf(setup.serviceKeys).map((k) => ({ ...k, service: true }))];
   if (feature === "touchque_login") { /* Touchque Login does not use the 2FA API key */ } else if (setup.apiKeys.error) info(`API keys could not be read: ${setup.apiKeys.error.message}`);
-  else mark(activeKeys.length > 0, activeKeys.length ? `Active API key: ${activeKeys.map((k) => `${k.keyId}${k.creatorStillMember === false ? " (its creator left: refused)" : ""}${k.requiresRotation ? " (needs rotation)" : ""}`).join(", ")}` : "No active API key in this organization");
+  else mark(activeKeys.length > 0, activeKeys.length ? `Active API key: ${activeKeys.map((k) => `${k.keyId}${k.service ? " (service key)" : ""}${k.creatorStillMember === false ? " (its creator left: refused)" : ""}${k.requiresRotation ? " (needs rotation)" : ""}`).join(", ")}` : "No active API key in this organization");
 
   const usesLogin = /touchque[\s_-]?login|\.login\.touchque\.com|Touch[Qq]ueLogin|ciam|openid|oidc|authorization_code/i.test(code) || (args.redirectUris || []).length > 0 || args.clientId;
   if (usesLogin) {
@@ -503,6 +521,7 @@ async function checkIntegration(ws, args, core) {
       const row = known.get(t);
       if (row && row.active === false) mark(false, `Action type ${t} is turned off: the guard refuses it until it is on (dashboard → 2FA API → Action types)`);
       else if (row) mark(true, `Action type ${t} exists`);
+      else if (t === "LOGIN") mark(true, LOGIN_BUILT_IN);
       else if (definesInCode) warn(`Action type ${t} is not in the workspace yet; the code defines it at startup, which changes the organization at every start: make sure the person wants that`);
       else mark(false, `Action type ${t} does not exist yet: ask the person, then touchque_define_action_type or the dashboard → 2FA API → Action types`);
     }
@@ -806,7 +825,7 @@ async function call(name, args, ws, core, config) {
       const m = Object.hasOwn(MOBILE, args.platform || "") ? MOBILE[args.platform] : null;
       if (!m) return fail(`mobile_sdk: which platform is the app? Call again with platform: ${MOBILE_PLATFORMS.join(", ")} (read the app's project files: Package.swift / *.xcodeproj, build.gradle(.kts), package.json with react-native, pubspec.yaml).`);
       const before = [];
-      if (!(setup.apiKeys.keys || []).some((k) => k.status === "ACTIVE")) before.push("No active API key for the backend: touchque_create_api_key (owners and admins), then TQ_API_KEY / TQ_API_SECRET in the backend's .env (never in the app).");
+      if (!hasActiveKey(setup)) before.push(NO_KEY_FOR_BACKEND);
       const facts = { install: m.install, requirements: m.requirements, apiKey: (setup.apiKeys.keys || []).find((k) => k.status === "ACTIVE" && k.mine)?.keyId || null, actionTypes: types0(setup) };
       const sectionsText = sectionsFor(m.docs, "mobile_sdk", MATERIAL_BUDGET.plain);
       return text(`# ${spec.label}, ${m.label}\n${before.length ? `\nBefore this works:\n${before.map((b) => `- ${b}`).join("\n")}\n` : ""}\nWorkspace: ${json(facts)}\n\n${CONTRACT}\nMobile SDK: the app becomes the approver for its own signed-in users; it never holds the API key. The backend asks for approvals the way it already does, with a server SDK (touchque_generate_integration feature phone_approval with the backend's language, or touchque_pick_sdk); the app enrols the user it has signed in (rule 5: the user comes from the app's own session, never typed in) and shows the requests. Push (APNs / FCM) and the app's branding are set in the dashboard → Mobile SDK (in the menu's Customers part). Change only the app's own files this needs; keep its navigation, state management and build setup.\nDocs: ${config.docsUrl}${spec.docs}\n\n## From the ${m.package} README (get_touchque_docs language "${m.docs}" for the rest)\n${sectionsText}`);
@@ -817,12 +836,13 @@ async function call(name, args, ws, core, config) {
     if (!sdk.published) before.push(`The ${sdk.label} SDK is not released yet: say so; prefer a released SDK (Node, PHP, Go, Python, Java, Ruby) if the stack allows.`);
     const login = args.feature === "touchque_login";
     const needsAction = ["phone_approval", "offline", "silent_sign_ins"].includes(args.feature) || (args.feature === "passkeys" && args.mode === "step_up");
-    if (!login && !(setup.apiKeys.keys || []).some((k) => k.status === "ACTIVE")) before.push("No active API key: touchque_create_api_key (owners and admins), then TQ_API_KEY / TQ_API_SECRET in .env.");
+    if (!login && !hasActiveKey(setup)) before.push(NO_KEY_FOR_BACKEND);
     if (args.feature === "passkeys" && !args.mode) before.push("Passkey sign-in (mode sign_in) or a passkey approving an action (mode step_up)? Call again with mode.");
     if (needsAction) {
       const action = args.action ? String(args.action).trim() : null;
       const known = Array.isArray(setup.actionTypes) ? setup.actionTypes.find((t) => t.type === action) : null;
       if (!action) before.push("Which action does the route protect? Pick an action type name (e.g. SEND_MONEY for a transfer) and call again with action, or define a new one.");
+      else if (!known && action === "LOGIN") { /* built in: created on the first sign-in request */ }
       else if (!known) before.push(`Action type ${action} does not exist in this organization; the guard refuses an unknown one. Tell the person and let them choose: touchque_define_action_type (asks them first), the dashboard → 2FA API → Action types, or, if they want it in their code, at startup (this changes the organization at every start):\n  ${DEFINE_ACTION[args.language](action, exampleName(action))}`);
       else if (known.active === false) before.push(`Action type ${action} is turned off; the guard refuses it until it is on (dashboard → 2FA API → Action types).`);
     }
@@ -934,7 +954,7 @@ async function call(name, args, ws, core, config) {
     if (name === "touchque_create_api_key") {
       const label = `Create API key "${String(args.name).slice(0, 60)}" in ${ctx.organization.name}`;
       const setup = await workspaceSetup(ws, ctx).catch(() => null);
-      if (setup && setup.apiKeys.youHaveAnActiveKey) return fail(`The person already has an active key here (${(setup.apiKeys.keys || []).filter((k) => k.mine && k.status === "ACTIVE").map((k) => k.keyId).join(", ")}). One active key per person: rotate or revoke it in the dashboard (2FA API → API keys).`);
+      if (setup && setup.apiKeys.youHaveAnActiveKey) return fail(`The person already has an active key here (${(setup.apiKeys.keys || []).filter((k) => k.mine && k.status === "ACTIVE").map((k) => k.keyId).join(", ")}). One active key per person: rotate or revoke it in the dashboard (2FA API → API keys). For a production server, a service key there is better: it belongs to the organization.`);
       if (!confirmed(ws, name, args)) return askFirst(ws, name, args, `${label}. Owners and admins only; Touchque asks ${clean(ctx.user.email)}'s phone, as the dashboard does.`);
       const r = await startChange(ws, label, "POST", "/v1/credentials", { name: String(args.name).slice(0, 60), ...(args.expiresInDays && { expiresInDays: args.expiresInDays }) });
       return r.done ? changeResult(label, r.done, ws) : text(waitingText(label, r));

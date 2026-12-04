@@ -419,7 +419,8 @@ finishes it), and the matching number is printed under the QR
 (challengeCode). requireTouchque / touchqueRouter / the step-up guard do
 this automatically — only hand-written offline routes need to pass it.
 
-BEFORE YOU WRITE CODE: every action type (e.g. "SEND_MONEY") MUST already
+BEFORE YOU WRITE CODE: LOGIN is built in (Touchque creates it on the first
+sign-in request), but every other action type (e.g. "SEND_MONEY") MUST already
 exist — either created in the Dashboard, or defined from code with
 tq.actionTypes.define('SEND_MONEY', { critical: true }) (SDK 4.0; Python
 tq.action_types, PHP $tq->actionTypes, Go client.ActionTypes — before 4.0 this
@@ -998,8 +999,9 @@ STEP 3 — ENVIRONMENT CHECK
   → Never proceed if secrets are not in environment variables.
 
 STEP 4 — ACTION TYPE & POLICY CHECK (skip this and the integration WILL fail on the first real request)
-  → Every action type used in requireTouchque('SEND_MONEY', ...) MUST exist
-    before you use it — either created in the Dashboard, or defined from
+  → LOGIN needs nothing: Touchque creates it on the first sign-in request.
+  → Every other action type used in requireTouchque('SEND_MONEY', ...) MUST
+    exist before you use it — either created in the Dashboard, or defined from
     code at startup:
     \`\`\`javascript
     await tq.actionTypes.define('SEND_MONEY', { name: 'Send money', critical: true }); // SDK 4.0 (was tq.actions.define)
@@ -1371,10 +1373,15 @@ When a user reports a problem, work through this tree in order:
 2. AUTHENTICATION ERRORS (401 / 403 from Touchque)
    → Ask: Is TQ_API_KEY (and TQ_API_SECRET) set in the environment? Is it the correct key for this environment (dev vs prod)?
    → Ask them to redact and share the exact error response body.
-   → Common causes: wrong key, key not propagated after deploy, IP whitelist mismatch.
+   → Common causes: wrong key, key not propagated after deploy, IP allowlist mismatch.
+   → 403 "This API key belongs to an organization its creator is no longer a member of":
+     a personal key stops when the person who made it leaves. Use a service key
+     (dashboard → Customers → 2FA API → API keys → Service keys): it belongs to
+     the organization.
 
 3. "unknown_action" (400 from Touchque) — NOT an SDK bug
-   → This means the action type (e.g. "SEND_MONEY") was never defined.
+   → This means the action type (e.g. "SEND_MONEY") was never defined (LOGIN
+     never causes it: Touchque creates LOGIN on the first sign-in request).
    → Fix: either create it in the Dashboard, or call
      tq.actionTypes.define('SEND_MONEY', { critical: true }) once at startup
      (SDK 4.0; before 4.0 it was tq.actions.define — on 4.x that call fails,

@@ -1026,3 +1026,46 @@ test("/ready is 503 when the SSO's keys cannot be read", async () => {
     jwks.close();
   }
 });
+
+// ── 4.8.2: LOGIN is built in; service keys count as the organization's key ──
+function workspaceWith({ actionTypes = [], credentials = [], serviceKeys = null } = {}) {
+  const ctx = { user: { email: "a@b.c" }, organization: { id: "o1", name: "Acme", role: "owner" }, organizations: [{ id: "o1", name: "Acme", role: "owner" }], features: [], platformOff: [] };
+  return {
+    calls: [], canWrite: true, claims: { gid: `g-${Math.random()}` }, context: async () => ctx,
+    tryDash: async (p) => {
+      if (p === "/v1/service-keys") return serviceKeys ? { data: { count: serviceKeys.length, viewer: { canManage: true }, serviceKeys }, error: null } : { data: null, error: { code: "not_for_ai_tools", message: "no" } };
+      return { data: p === "/v1/action-types" ? { actionTypes } : p === "/v1/credentials" ? { credentials, viewer: { canManage: true, hasActiveKey: credentials.length > 0 } } : p === "/v1/webhook" ? { callbackUrl: null } : p === "/v1/passkey-domain" ? { rpId: null } : null, error: null };
+    },
+    dash: async () => ({}),
+  };
+}
+
+test("4.8.2: LOGIN needs no action type; any other one still does", async () => {
+  const ws = workspaceWith();
+  const r = (await callTool("touchque_check_integration", { code: "router.post('/login', requireTouchque('LOGIN')); router.post('/pay', requireTouchque('SEND_MONEY'))", feature: "phone_approval" }, ws, {}, loadConfig({}))).content[0].text;
+  assert.match(r, /✅ LOGIN is built in/);
+  assert.doesNotMatch(r, /❌ Action type LOGIN/);
+  assert.match(r, /❌ Action type SEND_MONEY does not exist yet/);
+  const gen = (await callTool("touchque_generate_integration", { feature: "phone_approval", language: "node", framework: "express", action: "LOGIN" }, ws, {}, loadConfig({}))).content[0].text;
+  assert.doesNotMatch(gen, /Action type LOGIN does not exist/);
+  const setup = await tools41.workspaceSetup(ws, await ws.context());
+  assert.ok(setup.missing.some((m) => /LOGIN is built in/.test(m)));
+});
+
+test("4.8.2: an active service key is the organization's key; a personal-only setup is told about service keys", async () => {
+  const svc = workspaceWith({ actionTypes: [{ type: "SEND_MONEY", active: true }], serviceKeys: [{ keyId: "tq_svc_abc", name: "Prod", status: "ACTIVE", lastUsedAt: null, createdBy: { email: "a@b.c" } }] });
+  const setup = await tools41.workspaceSetup(svc, await svc.context());
+  assert.ok(!setup.missing.some((m) => /No active API key/.test(m)));
+  const snap = tools41.snapshotText(await svc.context(), setup, { canWrite: true });
+  assert.match(snap, /Service keys \(active\): tq_svc_abc "Prod"/);
+  const check = (await callTool("touchque_check_integration", { code: "router.post('/pay', requireTouchque('SEND_MONEY'))", feature: "phone_approval" }, svc, {}, loadConfig({}))).content[0].text;
+  assert.match(check, /✅ Active API key: tq_svc_abc \(service key\)/);
+
+  const none = workspaceWith({ actionTypes: [{ type: "SEND_MONEY", active: true }] });
+  const s2 = await tools41.workspaceSetup(none, await none.context());
+  assert.ok(s2.missing.some((m) => /service key for production/.test(m)));
+  assert.match(tools41.snapshotText(await none.context(), s2, { canWrite: true }), /Service keys: could not be read\./);
+  const gen = (await callTool("touchque_generate_integration", { feature: "phone_approval", language: "node", framework: "express", action: "SEND_MONEY" }, none, {}, loadConfig({}))).content[0].text;
+  assert.match(gen, /For a production server use a service key/);
+  assert.match(TOOLS.find((t) => t.name === "touchque_create_api_key").description, /personal key.*service key/);
+});

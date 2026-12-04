@@ -2,6 +2,19 @@
 
 
 
+## 4.8.2 (2026-12-05)
+
+Follows the 2026.12.04.2 release (LOGIN built in, service keys, per-organization rate limits).
+
+- LOGIN is built in: Touchque creates it in the workspace on the first sign-in request. The instructions, the
+  setup prompt, workspace_setup, check_integration and generate_integration no longer ask for it to be defined;
+  every other action type still must exist first.
+- Service keys: workspace_setup reads GET /v1/service-keys (shown as "could not be read" until the dashboard API
+  allows it for AI tools) and counts an active service key as the organization's key in setup, check and generate.
+  Where no key is active, the advice is a service key for production and touchque_create_api_key (personal) while
+  developing. touchque_create_api_key says its key stops when its creator leaves.
+- The auth errors explain the 403 for a key whose creator left the organization.
+
 ## 4.8.1 (2026-12-01)
 
 Server SDKs 6.1.0 on all seven registries (sdks 78e6f17): action type categories, riskLevel, correlationId, the

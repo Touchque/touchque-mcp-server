@@ -341,6 +341,61 @@ async function pageList(docsUrl) {
 // ── Search ─────────────────────────────────────────────────────────────────
 
 const PRICE = /\b(fiyat\w*|ucret\w*|price|prices|pricing|cost|costs|plans?|planlar\w*|abonelik\w*|subscription|billing|fatura\w*|odeme\w*|paket\w*)\b/;
+// The same without "ödeme": a route about the payment an approval protects drops the price note only when ödeme
+// was the one price word.
+const PRICE_NOT_PAYMENT = /\b(fiyat\w*|ucret\w*|price|prices|pricing|cost|costs|plans?|planlar\w*|abonelik\w*|subscription|billing|fatura\w*|paket\w*)\b/;
+
+// Questions whose plain words lead to the wrong pages: which sections to raise and which to
+// lower. Matched on the folded question; a factor multiplies a section's score (slug and heading are regexes).
+const ROUTES = [
+  {
+    // "How do I require phone approval for a payment?" — not billing, not a recovery code. Not when the question is
+    // about paying Touchque (an invoice, a card, a plan, a payment the person made) or about a new phone.
+    when: (f) => /(odeme|payment|\bpay\b|paying|money transfer|bank transfer|wire transfer|para transfer|send money|para gonder|havale|withdraw|para cek)/.test(f)
+      && /(onay|approv|2fa|step.?up|guard|protect|koru|zorunlu|require (?:an? )?(?:phone|approval|2fa))/.test(f)
+      && !/(fatura|invoice|billing|subscription|abonelik|\bcard\b|\bkart|\bplan\b|odeme yontem|payment method|odeme bilgi|refund|\biade|receipt|makbuz|odeme yapt|odemem|odememi|odedim|odedik|hesabim|onaylanmad|onay bekl|surer|ne zaman gel|we paid|i paid|paid by|my payment|pay with|pay by|ile odeme yap|activat|pending|to touchque|touchque a\b|\biban\b|how long|per approval|onay basina|her onay|do we pay|pay per|odeme yapiyor|odeme mi|odeme al|odeme yapmam|odeme gerek|gerek\w* mi|ucret|\bfree\b|have to pay|need to pay|\bcharge)/.test(f)
+      && !PRICE_NOT_PAYMENT.test(f),
+    raise: [[/^\/docs\/faq$/, /payment|odeme/i, 4], [/^\/docs\/api-reference$/, /requireTouchque/, 3], [/^\/docs\/(add-2fa|action-types)$/, null, 2.5]],
+    lower: [[/^\/docs\/billing$/, null, 0.1], [null, /recovery|kurtarma/i, 0.3], [/^\/docs\/changelog$/, null, 0.3]],
+    noPriceNote: true,
+  },
+  {
+    // A Touchque Login app's redirect URIs are its Callback URLs (Login setup → Apps). Not when the question names a
+    // social or other identity provider (then its own page is right), a webhook, employee SSO or a phone approval;
+    // a bare "callback URL" only next to Touchque Login, OAuth or OIDC (otherwise it is often the webhook's).
+    // The question must say it is about Touchque Login (or a customer sign-in app); a bare "redirect URI" is often
+    // an employee SSO app's.
+    when: (f) => ((/(?:redirect|yonlendirme)\w*\s+(?:uri|url|adres)|redirect_uri/.test(f) && /(touchque login|login app|login client|customer|musteri|sign.?up|kayit ol|client id|uygulamam|my app)/.test(f))
+        || (/callback url/.test(f) && /(touchque login|login app|login client|oauth|oidc|openid|redirect)/.test(f)))
+      && !/(push|accept|kabul|denied|reddet|result|sonuc|webhook|google|apple|microsoft|github|facebook|linkedin|social|sosyal|provider|saglayici|connection|baglanti|\bidp\b|saml|azure|entra|\bsso\b|single sign|intranet|internal|ic uygulama|employee|calisan|workforce|personel|staff|reject|\bred\b|kural|logout|sign.?out|cikis|onay|approv)/.test(f),
+    raise: [[/^\/docs\/login-setup$/, /callback url|add an app|uygulama ekleyin|^apps$/i, 4]],
+    lower: [[null, /social|sosyal|google|connections|baglanti/i, 0.3]],
+  },
+  {
+    // Adding Device risk to the company's own iOS / Android app: its page and the two app SDK READMEs. Not for a web
+    // app, a browser or a sign-in page, and not for reading results (visitors, confidence, alerts) on the dashboard.
+    when: (f) => /(device.?risk|cihaz risk)/.test(f)
+      && /(\bios\b|android|mobile app|mobil uygulama|native|swift|kotlin|flutter|app store|play store)/.test(f)
+      && /(\bapp\b|apps\b|uygulama|\bsdk\b|install|\bkur|integrat|entegr|\bekle|\badd\b|swift|kotlin|flutter)/.test(f)
+      && !/(server|backend|sunucu|\bapi\b|request.?id|verify|dogrula|webhook|result|sonuc|\bweb|browser|tarayici|sign.?in page|login page|giris sayfa|oturum acma sayfa|website|\bsite|script|\btag\b|safari|chrome|react app|visitor|ziyaretci|confidence|guven|alert|uyari|dashboard|rooted|jailbreak)/.test(f),
+    raise: [[/^\/docs\/device-risk-apps$/, null, 4], [/^\/docs\/device-risk-settings$/, /phone apps|telefon uygulama/i, 4], [/^sdk:device-risk-(ios|android)$/, /^(use|install|before you start)/i, 1.5]],
+    lower: [[/^\/docs\/login-setup$/, /mobile or desktop|mobil ya da masaustu|mobil ya da masaüstü/i, 0.2]],
+    // The platform the question names; both when it names neither (a "mobile app", Flutter) or both.
+    sdks: (f) => {
+      const ios = /(\bios\b|swift|app store|cocoapods|\bspm\b|iphone)/.test(f);
+      const android = /(android|kotlin|gradle|play store)/.test(f);
+      return ios === android ? ["device-risk-ios", "device-risk-android"] : ios ? ["device-risk-ios"] : ["device-risk-android"];
+    },
+  },
+];
+const routeFactor = (routes, d) => {
+  let x = 1;
+  for (const r of routes) {
+    for (const [slug, heading, k] of r.raise || []) if ((!slug || slug.test(d.slug || "")) && (!heading || heading.test(d.heading || ""))) x *= k;
+    for (const [slug, heading, k] of r.lower || []) if ((!slug || slug.test(d.slug || "")) && (!heading || heading.test(d.heading || ""))) x *= k;
+  }
+  return x;
+};
 
 // Product and technical words: in a Turkish question they carry the meaning.
 // "How do I set it up" words say what the person wants to do, not what about: they count little.
@@ -423,8 +478,10 @@ async function search(docsUrl, query, { limit = 3, lang = null, sdk = null } = {
   const wantSdk = sdk || Object.keys(SDK_WORDS).find((l) => SDK_WORDS[l].test(query)) || "node";
   const frontend = FRONTEND_Q.test(fold(query));
   const f = fold(query);
+  const routes = ROUTES.filter((r) => r.when(f));
+  const routeSdks = new Set(routes.flatMap((r) => (typeof r.sdks === "function" ? r.sdks(f) : r.sdks) || []));
   const notes = [];
-  if (PRICE.test(f)) notes.push("Touchque does not publish prices or plans in its docs. For a quote, ask Touchque through the support chat on https://support.touchque.com or your Touchque contact; an organization's features are in its dashboard (Settings → Modules).");
+  if (PRICE.test(f) && (!routes.some((r) => r.noPriceNote) || PRICE_NOT_PAYMENT.test(f))) notes.push("Touchque does not publish prices or plans in its docs. For a quote, ask Touchque through the support chat on https://support.touchque.com or your Touchque contact; an organization's features are in its dashboard (Settings → Modules).");
   if (/\b(401|403)\b/.test(f) || /(signature|imza|hmac)/.test(f) && /(invalid|gecersiz|fail|hata|reject|red|tutmuyor)/.test(f)) {
     notes.push("Touchque API (its auth middleware; the body's error names the case). 401 = something missing or stale: no x-api-key, SIGNATURE_REQUIRED, TIMESTAMP_REQUIRED, TIMESTAMP_EXPIRED (x-timestamp is Unix milliseconds, within ±5 minutes), NONCE_REQUIRED, NONCE_INVALID (x-nonce 16+ characters, new for every request). 403 = SIGNATURE_INVALID (the HMAC does not match), an unknown, revoked or expired key, or an IP that is not allowed. Signature = HMAC-SHA256(API_SECRET, METHOD:PATH:timestamp:nonce:sha256(body)), PATH with its query string, an empty body for GET; the SDKs sign for you. A 401 with 'Invalid signature' text often comes from the app's own webhook handler (the docs' example answers that), not from the Touchque API.");
   }
@@ -432,11 +489,11 @@ async function search(docsUrl, query, { limit = 3, lang = null, sdk = null } = {
   // A section's score is the better of its English and its Turkish version; it is shown in the question's language.
   const best = new Map(); // key → { s, en, tr }
   for (const d of index.docs) {
-    if (d.kind === "sdk" && d.sdk !== wantSdk && !(frontend && (d.sdk === "react" || d.sdk === "web"))) continue;
+    if (d.kind === "sdk" && d.sdk !== wantSdk && !routeSdks.has(d.sdk) && !(frontend && (d.sdk === "react" || d.sdk === "web"))) continue;
     const key = d.kind === "sdk" ? `${d.url}#${d.heading}` : `${d.slug}#${d.pos}`;
     const cur = best.get(key) || { s: 0 };
     cur[d.lang === "tr" ? "tr" : "en"] = d;
-    const s = score(index, d, d.lang === "tr" ? terms.tr : terms.en) * (d.kind === "sdk" ? 0.8 : 1);
+    const s = score(index, d, d.lang === "tr" ? terms.tr : terms.en) * (d.kind === "sdk" ? (routeSdks.has(d.sdk) ? 3 : 0.8) : 1) * routeFactor(routes, d);
     if (s > cur.s) cur.s = s;
     best.set(key, cur);
   }

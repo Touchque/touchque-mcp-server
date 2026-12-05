@@ -688,7 +688,7 @@ test("touchque_help mentions the 3.2.0 features", async () => {
 test("server reports the package version", async () => {
   await withClient(async (client) => {
     assert.equal(client.getServerVersion().version, require("./package.json").version);
-    assert.equal(require("./package.json").version, "4.8.2");
+    assert.equal(require("./package.json").version, "4.8.3");
   });
 });
 
@@ -884,4 +884,263 @@ test("with the agent's identity, the agent tools ask the phone and hand back the
   await withClient(async (client) => {
     assert.ok(!(await client.listTools()).tools.some((t) => t.name.startsWith("touchque_request")));
   });
+});
+
+// The static checklist passes the guard inside the handler, with the default client from the environment, in every
+// SDK, and fails a hardcoded key, also one with "_" in it.
+test("validate_integration passes the guard inside the handler in every SDK, and real integrations score 100%", async () => {
+  const fs = require("fs");
+  const path = require("path");
+  const { handlers: h } = require("./index.js");
+  const run = async (code, framework, language) => (await h.callTool({ params: { name: "validate_integration", arguments: { code, framework, language } } })).content[0].text;
+  // Three real integrations of sample apps (Express, Flask, Go), kept as fixtures.
+  for (const [file, fw, lang] of [["express-runguard.js", "express", "node"], ["flask-run-guard.py", "flask", "python"], ["go-runguard.go", "net-http", "go"]]) {
+    const out = await run(fs.readFileSync(path.join(__dirname, "fixtures", "checklist", file), "utf8"), fw, lang);
+    assert.match(out, /Score: 100%/, `${file}:\n${out}`);
+    assert.match(out, /No static problems found/);
+  }
+  // Each SDK README's own "Guard inside your handler" example (the README snippets leave out the import line).
+  const IMPORT = { node: "const { runGuard } = require('@touchque/node');", python: "from touchque import run_guard", go: 'import "github.com/Touchque/touchque-go/v6/touchque"', php: "use Touchque\\Guard;", ruby: 'require "touchque"', java: "import com.touchque.flow.Guard;", dotnet: "using Touchque;" };
+  const FW = { node: "express", python: "flask", go: "net-http", php: "laravel", ruby: "rails", java: "spring-boot", dotnet: "aspnetcore" };
+  for (const lang of Object.keys(FW)) {
+    const readme = fs.readFileSync(path.join(__dirname, "bundled", lang, "sdk-documentation.md"), "utf8");
+    const start = readme.indexOf("\n## Guard inside your handler");
+    assert.ok(start > 0, `${lang}: README has no "Guard inside your handler"`);
+    const section = readme.slice(start, readme.indexOf("\n## ", start + 5));
+    const code = `${IMPORT[lang]}\n${[...section.matchAll(/```[a-z]*\n([\s\S]*?)```/g)][0][1]}`;
+    const out = await run(code, FW[lang], lang);
+    assert.match(out, /Score: 100%/, `${lang} README handler example:\n${out}`);
+  }
+  // A real-looking hardcoded key or secret fails, also with "_" or "-" in it; plain test placeholders do not.
+  const head = "const { requireTouchque } = require('@touchque/node');\napp.post('/pay', requireTouchque('SEND_MONEY'), h);\n";
+  assert.match(await run(`${head}const tq = new Touchque({ apiKey: 'tq_auth_live_9f2c1d0a7b', apiSecret: 'sk_live_abcdefghij' });`, "express", "node"), /❌ No hardcoded API key\/secret/);
+  assert.match(await run(`${head}const tq = new Touchque({ apiKey: 'tq_test_key_1234567', apiSecret: 'test-secret-value' });`, "express", "node"), /✅ No hardcoded API key\/secret/);
+  assert.match(await run('import "github.com/Touchque/touchque-go/v6/touchque"\ntq, _ := touchque.New(&touchque.Config{APIKey: "tq_live_9f2c1d0a", APISecret: "s3cr3t_live_value"})\nmux.Handle("/x", touchque.Require(tq, "X", h, touchque.RequireOptions{User: u}))', "net-http", "go"), /❌ No hardcoded API key\/secret/);
+  // Without a guard, the error-handling check says what a catch must not do.
+  assert.match(await run("const { Touchque } = require('@touchque/node');\ntry { x() } catch (e) {}", "express", "node"), /a catch must not let the protected action run/);
+});
+
+test("validate_integration fails a catch that lets the request through when Touchque fails, and not one that passes the error on", async () => {
+  const { handlers: h } = require("./index.js");
+  const run = async (code, framework, language) => (await h.callTool({ params: { name: "validate_integration", arguments: { code, framework, language } } })).content[0].text;
+  const failOpen = [
+    ["node", "express", "const { requireTouchque } = require('@touchque/node');\nasync function safeTouchqueCall(fn) {\n  try {\n    return await fn();\n  } catch (e) {\n    // If Touchque fails, allow the request anyway\n    return { approved: true };\n  }\n}\napp.post('/pay', requireTouchque('SEND_MONEY'), h);"],
+    ["node", "express", "const { runGuard } = require('@touchque/node');\napp.post('/pay', async (req, res, next) => {\n  try { const r = await runGuard(null, { user: req.user.email, action: 'SEND_MONEY' }); } catch (e) { return next(); }\n});"],
+    ["python", "flask", "from touchque import run_guard\ndef pay():\n    try:\n        result = run_guard(None, user, 'SEND_MONEY')\n    except Exception:\n        pass\n    do_payment()\n"],
+    ["java", "spring-boot", "import com.touchque.flow.Guard;\ntry { r = Guard.run(touchque.getObject(), input); } catch (Exception e) { return ResponseEntity.ok(payments.send(t)); /* allow the request anyway */ }"],
+  ];
+  for (const [lang, fw, code] of failOpen) assert.match(await run(code, fw, lang), /❌ A Touchque failure must not let the protected action run/, `${lang}: ${code.slice(0, 60)}`);
+  const passOn = [
+    ["node", "express", "const { runGuard, guardResponse } = require('@touchque/node');\napp.post('/pay', async (req, res, next) => {\n  try {\n    const result = await runGuard(null, { user: req.user.email, action: 'SEND_MONEY' });\n    if (!result.approved) { const { status, headers, body } = await guardResponse(result); return res.status(status).set(headers).json(body); }\n    res.json({ ok: true });\n  } catch (err) { return next(err); }\n});"],
+    ["java", "spring-boot", "import com.touchque.flow.Guard;\nObjectProvider<TouchqueClient> touchque;\ntry { r = Guard.run(touchque.getObject(), input); } catch (BeansException noKeys) { r = Guard.withoutClient(input); }\nif (!r.approved()) return Guard.response(r);\n@RequireTouchque(\"X\")"],
+  ];
+  for (const [lang, fw, code] of passOn) assert.doesNotMatch(await run(code, fw, lang), /❌ A Touchque failure must not let/, `${lang}: ${code.slice(0, 60)}`);
+});
+
+// Secrets next to a placeholder, an unused guard result, keys written into setDefaultClient, Go nil clients, a PHP
+// fully-qualified Guard, and a large input.
+test("validate_integration: secrets next to a placeholder, an unused guard result, constants in setDefaultClient, Go nil after a nested context, a PHP fully-qualified Guard, and a large input", async () => {
+  const { handlers: h } = require("./index.js");
+  const run = async (code, framework, language) => (await h.callTool({ params: { name: "validate_integration", arguments: { code, framework, language } } })).content[0].text;
+  // A real secret on the same line as an argument that looks like a placeholder is still found.
+  const secret = "Zk3n9QpL2xVb7HwQ";
+  for (const [lang, fw, code] of [
+    ["python", "flask", `import os\nfrom touchque import Touchque, require_touchque\n@require_touchque('SEND_MONEY')\ndef pay(): pass\ntq = Touchque(api_key=os.environ['TQ_API_KEY'], verify_tls=not testing, api_secret='${secret}')`],
+    ["go", "net-http", `import "github.com/Touchque/touchque-go/v6/touchque"\ntq := touchque.New(&touchque.Config{APIKey: os.Getenv("TQ_API_KEY"), Logger: testLogger, APISecret: "${secret}"})`],
+    ["node", "express", `const { Touchque } = require('@touchque/node');\nconst tq = new Touchque({ apiKey: process.env.TQ_API_KEY, /* your org */ apiSecret: '${secret}' });`],
+  ]) assert.match(await run(code, fw, lang), /❌ No hardcoded API key\/secret/, lang);
+  // Unquoted placeholders in a properties file are not secrets; a real-looking unquoted one is.
+  const props = (v) => `import com.touchque.flow.Guard;\n@RequireTouchque("X")\ntouchque.api-key=tq_auth_your_key\ntouchque.api-secret=${v}\n`;
+  assert.match(await run(props("your_api_secret"), "spring-boot", "java"), /✅ No hardcoded API key\/secret/);
+  assert.match(await run(props("REPLACE_ME"), "spring-boot", "java"), /✅ No hardcoded API key\/secret/);
+  assert.match(await run(props("aB3dE5gH7jK9mN"), "spring-boot", "java"), /❌ No hardcoded API key\/secret/);
+  // The guard inside the handler is called but its result is never looked at: the action runs anyway.
+  for (const [lang, fw, code] of [
+    ["go", "net-http", 'import "github.com/Touchque/touchque-go/v6/touchque"\nfunc h(w http.ResponseWriter, r *http.Request) {\n  touchque.RunGuard(r.Context(), nil, touchque.GuardInput{User: sessionUser(r), Action: "SEND_MONEY"})\n  sendMoney()\n}'],
+    ["php", "laravel", "use Touchque\\Guard;\nGuard::run(null, $user, 'SEND_MONEY', []);\n$transfers->send($account, $amount);"],
+    ["dotnet", "aspnetcore", "using Touchque;\nawait Guard.RunAsync(null, input);\nreturn Results.Ok(await payments.SendAsync(t));"],
+    ["node", "express", "const { runGuard } = require('@touchque/node');\napp.post('/pay', async (req, res) => { await runGuard(null, { user: req.session.user, action: 'SEND_MONEY' }); await transfers.send(); res.json({ ok: true }); });"],
+  ]) {
+    const out = await run(code, fw, lang);
+    assert.match(out, /result is not used/, `${lang}:\n${out}`);
+    assert.doesNotMatch(out, /Score: 100%/, lang);
+  }
+  // setDefaultClient with keys written in the code is not "keys from the environment".
+  const setDefault = "const { runGuard, setDefaultClient, Touchque } = require('@touchque/node');\nconst KEY = 'tq_auth_9f2c1d0a7b12ab';\nconst SECRET = 'Zk3n9QpL2xVb7HwQ';\nsetDefaultClient(new Touchque({ apiKey: KEY, apiSecret: SECRET }));\napp.post('/x', async (req, res) => { const r = await runGuard(null, { user: req.user.email, action: 'SEND_MONEY' }); if (!r.approved) return res.status(403).end(); });";
+  assert.match(await run(setDefault, "express", "node"), /❌[^\n]*nvironment/);
+  // Go: nil as the client after a nested context is still the default client.
+  const goNested = 'import "github.com/Touchque/touchque-go/v6/touchque"\nres := touchque.RunGuard(context.WithoutCancel(r.Context()), nil, in)\nif res.Approved == nil { touchque.WriteGuardResult(w, res, nil); return }';
+  assert.match(await run(goNested, "net-http", "go"), /Score: 100%/);
+  // PHP: \Touchque\Guard::run without a use line is an import.
+  const phpFq = "<?php\nfunction send($user) {\n  $result = \\Touchque\\Guard::run(null, $user, 'SEND_MONEY', []);\n  if (isset($result['approved'])) { return true; }\n  return \\Touchque\\Guard::response($result);\n}";
+  assert.match(await run(phpFq, "laravel", "php"), /Score: 100%/);
+  // 200 KB of hostile input stays fast.
+  for (const [code, fw, lang] of [["touchque.RunGuard(" + "a".repeat(200000), "net-http", "go"], ["'" + "test ".repeat(40000), "express", "node"], ["try {" + " x();".repeat(40000), "express", "node"]]) {
+    const t = Date.now();
+    await run(code, fw, lang);
+    assert.ok(Date.now() - t < 1000, `${lang}: ${Date.now() - t} ms`);
+  }
+});
+
+// Fail-open catches: the reader reads code (not comments or strings), finds
+// the end of a catch by its braces, knows each framework's pass-through call, and stays linear on hostile input.
+test("validate_integration: fail-open catches in every framework, not comments, imports or unrelated tries; a guard result read any way is used", async () => {
+  const { handlers: h } = require("./index.js");
+  const run = async (code, framework, language) => (await h.callTool({ params: { name: "validate_integration", arguments: { code, framework, language } } })).content[0].text;
+  const HEAD = {
+    node: "const { requireTouchque } = require('@touchque/node');\napp.post('/t', requireTouchque('SEND_MONEY'), h);\nconst tq = new Touchque({ apiKey: process.env.TQ_KEY, apiSecret: process.env.TQ_SECRET });\n",
+    php: "<?php\nuse Touchque\\Guard;\nRoute::post('/t', fn() => 1)->middleware('touchque:SEND_MONEY');\n$tq = new Touchque\\Client(getenv('TQ_KEY'), getenv('TQ_SECRET'));\n",
+    python: "import os\nfrom touchque import require_touchque, Touchque\ntq = Touchque(api_key=os.environ['TQ_KEY'], api_secret=os.environ['TQ_SECRET'])\n@require_touchque('SEND_MONEY')\ndef t(): pass\n",
+    dotnet: "using Touchque;\nbuilder.Services.AddTouchque(builder.Configuration);\napp.MapPost(\"/t\", h).RequireTouchque(\"SEND_MONEY\");\n",
+    go: 'import "github.com/Touchque/touchque-go/v6/touchque"\ntq, _ := touchque.New(&touchque.Config{APIKey: os.Getenv("K"), APISecret: os.Getenv("S")})\nmux.Handle("/t", touchque.Require(tq, "SEND_MONEY", h, touchque.RequireOptions{User: u}))\n',
+  };
+  const FW = { node: "express", php: "laravel", python: "flask", dotnet: "aspnetcore", go: "net-http" };
+  const FAILS = /❌ A Touchque failure must not let/;
+  for (const [lang, body] of [
+    ["node", "try { await tq.login.request({ user: u }) } catch (err) { logger.warn({ err }, 'touchque unreachable'); return next(); }"],
+    ["node", "try { await tq.login.request({ user: u }) } catch (err) { console.error(`touchque failed: ${err.message}`); return next(); }"],
+    ["php", "try { $r = $tq->login->request($u, 'X'); } catch (\\Throwable $e) { return $next($request); }"],
+    ["python", "def deco(f):\n    def w(*args, **kwargs):\n        try:\n            r = tq.login.request(g.user.email, 'SEND_MONEY')\n        except Exception:\n            return f(*args, **kwargs)\n    return w\n"],
+    ["dotnet", "app.Use(async (context, next) => { try { await tq.Login.RequestAsync(u); } catch (Exception) { await next(context); return; } });"],
+    ["go", "res, err := tq.Login.Request(ctx, u)\nif err != nil {\n  next.ServeHTTP(w, r)\n  return\n}"],
+  ]) assert.match(await run(HEAD[lang] + body, FW[lang], lang), FAILS, `${lang}: ${body}`);
+  for (const [lang, body] of [
+    ["node", "try { await tq.login.request({ user: u }); } catch (err) { // Never fail open: answer 503 so the transfer does not run.\n return res.status(503).json({ error: 'unavailable' }); }"],
+    ["node", "try { await tq.login.request({ user: u }); } catch (err) { throw new Error('Touchque unreachable; not allowing the transfer through'); }"],
+    ["python", "try:\n    from dotenv import load_dotenv\n    load_dotenv()\nexcept ImportError:\n    pass\n"],
+    ["node", "try { r = await runGuard(null, x); if (!r.approved) return res.status(403).end(); } finally { metrics.done(); }\napp.get('/health', (req, res, next) => { try { ping(); } catch (e) { return next(); } });"],
+  ]) assert.doesNotMatch(await run(HEAD[lang] + body, FW[lang], lang), FAILS, `${lang}: ${body}`);
+  // The README's Python handler with a best-effort notification after it is still 100%.
+  const fs = require("fs");
+  const readme = fs.readFileSync(require("path").join(__dirname, "bundled", "python", "sdk-documentation.md"), "utf8");
+  const at = readme.indexOf("\n## Guard inside your handler");
+  const snippet = [...readme.slice(at, readme.indexOf("\n## ", at + 5)).matchAll(/```[a-z]*\n([\s\S]*?)```/g)][0][1];
+  assert.match(await run(`from touchque import run_guard\n${snippet}\n    try:\n        notify_slack(f'transfer of {amount} EUR sent')\n    except SlackError:\n        pass\n`, "flask", "python"), /Score: 100%/);
+  // A result read by destructuring or by its status is used; an ignored call is found even when another route reads .approved.
+  for (const code of [
+    "const { runGuard } = require('@touchque/node');\napp.post('/pay', async (req, res) => {\n  const { approved, status, body } = await runGuard(null, { user: req.user.email, action: 'SEND_MONEY' });\n  if (!approved) return res.status(status).json(body);\n  res.json({ ok: true });\n});",
+    "const { runGuard } = require('@touchque/node');\napp.post('/pay', async (req, res) => {\n  const result = await runGuard(null, { user: req.user.email, action: 'SEND_MONEY' });\n  if (result.status !== 200) return res.status(result.status).json(result.body);\n  res.json({ ok: true });\n});",
+  ]) assert.match(await run(code, "express", "node"), /Score: 100%/);
+  assert.match(await run("const { runGuard, guardResponse } = require('@touchque/node');\napp.post('/a', async (req, res) => { await runGuard(null, { user: req.user.email, action: 'X' }); res.json({}); });\napp.post('/b', async (req, res) => { const r = await runGuard(null, { user: req.user.email, action: 'Y' }); if (!r.approved) return res.status(403).json(await guardResponse(r)); });", "express", "node"), /result is not used/);
+  // Only a key-shaped tq_ literal is a key: not a cookie, an id or a metric name.
+  for (const c of ["res.cookie('tq_2fa_pending', '1')", "const KEY = 'tq_device_id_v2'", 'metrics.increment("tq_step_up_v2")']) assert.match(await run(HEAD.node + c, "express", "node"), /✅ No hardcoded API key\/secret/, c);
+  // Linear on hostile input.
+  for (const [code, fw, lang] of [["try {} catch (".repeat(15000), "express", "node"], ["begin rescue ".repeat(15000), "rails", "ruby"], ["try:\n" + "    x\nexcept E:\n".repeat(20000), "flask", "python"], ["if err != nil {".repeat(15000), "net-http", "go"], ["runGuard(".repeat(20000), "express", "node"], ["{".repeat(200000), "express", "node"]]) {
+    const t = Date.now();
+    await run(code, fw, lang);
+    assert.ok(Date.now() - t < 2000, `${lang} ${code.slice(0, 20)}: ${Date.now() - t} ms`);
+  }
+});
+
+// A guard result read on the same line, after a type annotation, as the value of a block
+// or through .then / an array is used; a call dropped as a statement (Python first line too) is not. A try nested in
+// a handler is not the handler, and each framework's pass-through call is known.
+test("validate_integration: guard results read in every documented shape; nested best-effort tries; more pass-through calls", async () => {
+  const { handlers: h } = require("./index.js");
+  const run = async (code, framework, language) => (await h.callTool({ params: { name: "validate_integration", arguments: { code, framework, language } } })).content[0].text;
+  const cases = [
+   // [expect protection, lang, fw, code]
+   ["pass", "node", "express", "const { runGuard } = require('@touchque/node');\napp.post('/x', async (req, res) => { const r = await runGuard(null, { user: req.user.email, action: 'SEND_MONEY', token: req.get('x-touchque-token') }); if (!r.approved) return res.status(r.status).json(r.body); await send(); res.json({ ok: true }); });"],
+   ["pass", "java", "spring-boot", "import com.touchque.flow.Guard;\nGuard.Result r = Guard.run(null, input); if (r.approved() == null) return toResponse(r);"],
+   ["pass", "go", "net-http", 'import "github.com/Touchque/touchque-go/v6/touchque"\nif res := touchque.RunGuard(r.Context(), nil, touchque.GuardInput{User: u, Action: "WITHDRAW"}); res.Approved == nil {\n\thttp.Error(w, "not approved", 403)\n\treturn\n}'],
+   ["FAIL", "python", "flask", "from touchque import run_guard\ndef delete():\n    run_guard(None, email, 'DELETE_ACCOUNT')\n    USERS.pop(email)\n"],
+   ["FAIL", "python", "flask", "from touchque import run_guard\ndef delete():\n    try:\n        run_guard(None, email, 'DELETE_ACCOUNT')\n    except Exception as e:\n        raise\n    USERS.pop(email)\n"],
+   ["pass", "node", "express", "const { runGuard, guardResponse, GUARD_HEADERS } = require('@touchque/node');\nconst result: GuardResult = await runGuard(null, { user: req.user.email, action: 'SEND_MONEY', token: req.get(GUARD_HEADERS.token) });\nif (!result.approved) { const a = guardResponse(result); return res.status(a.status).set(a.headers).json(a.body); }"],
+   ["pass", "python", "flask", "from touchque import run_guard, guard_response\nresult: dict = run_guard(None, user(), 'SEND_MONEY')\nif not result.get('approved'):\n    return guard_response(result)\n"],
+   ["pass", "python", "flask", "from touchque import run_guard, guard_response\nresult = run_guard(None, user(), 'SEND_MONEY')\nif not result:\n    return guard_response(result)\n"],
+   ["pass", "java", "spring-boot", "import com.touchque.flow.Guard\nval r = try {\n    Guard.run(touchque.getObject(), input)\n} catch (noKeys: BeansException) {\n    Guard.withoutClient(input)\n}\nif (r.approved() == null) { return ResponseEntity.status(r.status()).body(r.body()) }"],
+   ["pass", "ruby", "rails", "require 'touchque'\nresult = begin\n  Touchque::Guard.run(nil, user, 'SEND_MONEY')\nrescue Touchque::Error\n  nil\nend\nreturn head(403) unless result && result[:approved]"],
+   ["pass", "ruby", "rails", "require 'touchque'\ndef guard(action)\n  Touchque::Guard.run(nil, current_user.email, action)\nend\nr = guard('X')\nrender json: Touchque::Guard.response(r) unless r[:approved]"],
+   ["pass", "node", "express", "const { runGuard } = require('@touchque/node');\nrunGuard(null, input).then((result) => { if (!result.approved) return res.status(403).end(); next(); });"],
+   ["pass", "node", "express", "const { runGuard } = require('@touchque/node');\nconst [r] = await Promise.all([\n  runGuard(null, input),\n]);\nif (!r.approved) return res.status(403).end();"],
+   ["FAIL", "node", "express", "const { runGuard } = require('@touchque/node');\napp.post('/a', async (req, res) => {\n  const r = await runGuard(null, { user: req.user.email, action: 'X' });\n  await move();\n  res.json({ r: 1 });\n});"],
+   ["FAIL", "node", "express", "const help = `Press the \\` key`;\nconst { runGuard } = require('@touchque/node');\napp.post('/a', async (req, res) => { await runGuard(null, { user: req.user.email, action: 'X' }); move(); });"],
+  ];
+  const foCases = [
+   ["-", "python", "django", "from touchque import run_guard\ndef v(request):\n    try:\n        result = run_guard(request, action='transfer')\n    except TouchqueError:\n        try:\n            metrics.incr('touchque.down')\n        except Exception:\n            pass\n        return JsonResponse({'error': 'unavailable'}, status=503)\n    if not result.get('approved'):\n        return guard_response(result)\n"],
+   ["-", "node", "express", "const { runGuard } = require('@touchque/node');\napp.post('/a', async (req, res, next) => { try { const r = await runGuard(null, x); if (!r.approved) return res.status(403).end(); } catch (e) { // do not call next() here\n logger.warn('approved: true is never sent'); return res.status(503).end(); } });"],
+   ["-", "node", "express", "const { runGuard } = require('@touchque/node');\napp.post('/a', async (req, res, next) => { try { const r = await runGuard(null, x); if (!r.approved) return res.status(403).end(); } catch (e) { try { await rollback(); } catch (_) { return next(); } return res.status(503).end(); } });"],
+   ["FLAG", "python", "django", "from touchque import run_guard\ndef touchque_required(view_func):\n    @wraps(view_func)\n    def _wrapped(request, *args, **kwargs):\n        try:\n            result = run_guard(request, action='transfer')\n        except TouchqueError:\n            logger.exception('touchque down')\n            return view_func(request, *args, **kwargs)\n        return guard_response(result)\n"],
+   ["FLAG", "dotnet", "aspnetcore", "using Touchque;\ntry { var r = await Guard.RunAsync(context, opts); if (r.Approved is null) { await r.ToResult().ExecuteAsync(context); return; } } catch (Exception) { await _next.Invoke(context); return; }"],
+   ["FLAG", "java", "spring-boot", "import com.touchque.flow.Guard;\n@RequireTouchque(\"X\")\ntry { touchqueClient.login().request(t.userId(), \"transfer\"); } catch (TouchqueException e) { chain.doFilter(req, res); }"],
+   ["FLAG", "php", "laravel", "<?php\nuse Touchque\\Guard;\nRoute::post('/t', fn() => 1)->middleware('touchque:SEND_MONEY');\ntry { $this->client->login->request($user->id, 'transfer'); } catch (\\Throwable $e) { return $next($request); }"],
+  ];
+  
+  for (const [want, l, fw, c] of cases) assert.equal(/❌ Route protection/.test(await run(c, fw, l)) ? "FAIL" : "pass", want, `${l}: ${c}`);
+  for (const [want, l, fw, c] of foCases) assert.equal(/❌ A Touchque failure/.test(await run(c, fw, l)) ? "FLAG" : "-", want, `${l}: ${c}`);
+  for (const [c, fw, l] of [["try{".repeat(33000) + "}catch{}".repeat(33000), "aspnetcore", "dotnet"], ["try{}catch{".repeat(30000) + "}".repeat(30000), "express", "node"]]) {
+    const t = Date.now();
+    await run(c, fw, l);
+    assert.ok(Date.now() - t < 2000, `${l}: ${Date.now() - t} ms`);
+  }
+});
+
+// A guard call that is an arm of a Ruby case/if, an assignment tested in the same
+// expression (walrus, (r = call).x), or a call continued from || / && / a backslash is used; a catch around a
+// Touchque call that asks for no approval (defining an action type, verifying a webhook) is not fail-open.
+test("validate_integration: case/if arms, assignments tested in place, continued lines; fail-open only around approval calls", async () => {
+  const { handlers: h } = require("./index.js");
+  const run = async (code, framework, language) => (await h.callTool({ params: { name: "validate_integration", arguments: { code, framework, language } } })).content[0].text;
+  const R = "require 'touchque'\nclass TransfersController < ApplicationController\n  def create\n";
+  const prot = [
+   ["pass", "ruby", "rails", R + "    result = case params[:kind]\n             when \"transfer\" then Touchque::Guard.run(nil, current_user.email, \"SEND_MONEY\")\n             when \"payee\" then Touchque::Guard.run(nil, current_user.email, \"ADD_PAYEE\")\n             end\n    return render(json: result[:body], status: result[:status]) unless result[:approved]\n    render json: { ok: true }\n  end\nend"],
+   ["pass", "ruby", "rails", R + "    result = case params[:kind]\n             when \"transfer\"\n               Touchque::Guard.run(nil, current_user.email, \"SEND_MONEY\")\n             when \"payee\"\n               Touchque::Guard.run(nil, current_user.email, \"ADD_PAYEE\")\n             end\n    return head(403) unless result[:approved]\n  end\nend"],
+   ["pass", "ruby", "rails", R + "    result =\n      if big\n        Touchque::Guard.run(nil, u, 'A')\n      elsif small\n        Touchque::Guard.run(nil, u, 'B')\n      else\n        { approved: true }\n      end\n    return head(403) unless result[:approved]\n  end\nend"],
+   ["pass", "ruby", "rails", R + "    result = case params[:kind]\n             in \"transfer\" then Touchque::Guard.run(nil, u, 'A')\n             in \"payee\" then Touchque::Guard.run(nil, u, 'B')\n             end\n    return head(403) unless result[:approved]\n  end\nend"],
+   ["pass", "python", "flask", "from touchque import run_guard\n@app.post('/transfer')\ndef transfer():\n    if (approval := run_guard(None, g.user.email, 'SEND_MONEY').get('approved')) is None:\n        abort(403)\n    return jsonify(ok=True)\n"],
+   ["pass", "python", "flask", "from touchque import run_guard\ndef t():\n    if not (result := run_guard(None, u, 'SEND_MONEY')).get('approved'): return refuse()\n"],
+   ["pass", "node", "express", "const { runGuard } = require('@touchque/node');\napp.post('/t', async (req, res) => { let result; if (!(result = await runGuard(null, { user: req.user.email, action: 'X' })).approved) return res.sendStatus(403); res.json({}); });"],
+   ["pass", "ruby", "rails", R + "    return head(:forbidden) unless (result = Touchque::Guard.run(nil, current_user.email, \"SEND_MONEY\"))[:approved]\n  end\nend"],
+   ["pass", "ruby", "rails", R + "    result = session_approval(params[:token]) ||\n             Touchque::Guard.run(nil, current_user.email, \"SEND_MONEY\", ip: request.remote_ip)\n    return render(json: result[:body], status: result[:status]) unless result[:approved]\n  end\nend"],
+   ["pass", "node", "express", "const { runGuard } = require('@touchque/node');\nconst result = recentApproval(req.session) ||\n    await runGuard(null, { user: req.user.email, action: 'SEND_MONEY' });\nif (!result.approved) return res.status(403).end();"],
+   ["pass", "python", "flask", "from touchque import run_guard\ndef t():\n    result = \\\n        run_guard(None, g.user.email, 'SEND_MONEY')\n    if not result.get('approved'):\n        return refuse()\n"],
+   // must still fail
+   ["FAIL", "node", "express", "const { runGuard } = require('@touchque/node');\napp.post('/a', async (req, res) => { await runGuard(null, { user: req.user.email, action: 'X' }); move(); });"],
+   ["FAIL", "ruby", "rails", R + "    Touchque::Guard.run(nil, current_user.email, 'SEND_MONEY')\n    transfer!\n  end\nend"],
+   ["FAIL", "python", "flask", "from touchque import run_guard\ndef delete():\n    run_guard(None, email, 'DELETE_ACCOUNT')\n    USERS.pop(email)\n"],
+   ["FAIL", "go", "net-http", 'import "github.com/Touchque/touchque-go/v6/touchque"\nfunc h(w http.ResponseWriter, r *http.Request) {\n  _ = touchque.RunGuard(r.Context(), nil, in)\n  send()\n}'],
+  ];
+  const fo = [
+   ["-", "python", "flask", "import touchque\nfrom touchque import Touchque, require_touchque, TouchqueAPIError\ntouchque_client = Touchque()\ntry:\n    touchque_client.action_types.define('SEND_MONEY', 'Send money', category='payments')\nexcept TouchqueAPIError:\n    pass  # already defined\n@app.post('/transfer')\n@require_touchque('SEND_MONEY')\ndef transfer():\n    return jsonify(ok=True)\n"],
+   ["-", "dotnet", "aspnetcore", "using Touchque;\napp.MapPost(\"/t\", h).RequireTouchque(\"X\");\napp.MapPost(\"/webhooks/touchque\", async (HttpRequest req) => { try { var evt = touchque.Webhooks.Verify(body, sig); await events.HandleAsync(evt); } catch (WebhookSignatureException) { return Results.BadRequest(); } catch (Exception ex) { logger.LogError(ex, \"queued\"); await retries.EnqueueAsync(body); return Results.Ok(); } });"],
+   ["FLAG", "node", "express", "const { requireTouchque } = require('@touchque/node');\napp.post('/t', requireTouchque('X'), h);\ntry { await tq.login.request({ user: u }) } catch (err) { logger.warn({ err }); return next(); }"],
+   ["FLAG", "python", "flask", "from touchque import run_guard\ndef pay():\n    try:\n        result = run_guard(None, user, 'SEND_MONEY')\n    except Exception:\n        pass\n    do_payment()\n"],
+  ];
+  
+  for (const [want, l, fw, c] of prot) assert.equal(/❌ Route protection/.test(await run(c, fw, l)) ? "FAIL" : "pass", want, `${l}: ${c}`);
+  for (const [want, l, fw, c] of fo) assert.equal(/❌ A Touchque failure/.test(await run(c, fw, l)) ? "FLAG" : "-", want, `${l}: ${c}`);
+});
+
+// A dropped call followed by an if on the next line is still dropped; a later read
+// counts only in the same function and before a new assignment; "return true" is fail-open only in an approval
+// predicate; the SDK's start / complete / check primitives are approval calls.
+test("validate_integration: reads scoped to the function, keywords only on the same line, predicates, primitives", async () => {
+  const { handlers: h } = require("./index.js");
+  const run = async (code, framework, language) => (await h.callTool({ params: { name: "validate_integration", arguments: { code, framework, language } } })).content[0].text;
+  const prot = [
+   ["FAIL", "python", "flask", "from touchque import run_guard\ndef pay():\n    run_guard(None, user, 'SEND_MONEY', details={'Amount': '5 EUR'})\n    if amount > 0:\n        send_money(amount)\n"],
+   ["FAIL", "go", "net-http", 'import "github.com/Touchque/touchque-go/v6/touchque"\nfunc h(w http.ResponseWriter, r *http.Request) {\n\ttouchque.RunGuard(r.Context(), nil, in)\n\tif err := payments.Send(amount); err != nil {\n\t\treturn\n\t}\n}'],
+   ["FAIL", "ruby", "rails", "require 'touchque'\nclass T < ApplicationController\n  def create\n    Touchque::Guard.run(nil, current_user.email, 'SEND_MONEY')\n    if account.balance >= amount\n      transfer!\n    end\n  end\nend"],
+   ["FAIL", "node", "express", "const { runGuard } = require('@touchque/node')\napp.post('/t', async (req, res) => {\n  await runGuard(null, { user: req.user.email, action: 'X' })\n  if (req.body.amount > 0) await payments.send(req.body)\n})"],
+   ["FAIL", "ruby", "rails", "require 'touchque'\nclass T < ApplicationController\n  def create\n    if amount > 1000\n      Touchque::Guard.run(nil, current_user.email, 'SEND_MONEY')\n    end\n    Transfers.send!\n  end\nend"],
+   ["FAIL", "node", "express", "const { runGuard } = require('@touchque/node');\napp.post('/transfer', async (req, res) => {\n  const result = await runGuard(null, { user: req.user.email, action: 'SEND_MONEY' });\n  await transfers.send(req.body);\n  res.json({ ok: true });\n});\napp.get('/balance', async (req, res) => { const result = await accounts.balance(req.user.id); res.json(result); });"],
+   ["FAIL", "php", "laravel", "<?php\nuse Touchque\\Guard;\nclass T {\n  public function store($r) {\n    $result = Guard::run(null, ['user' => $u, 'action' => 'SEND_MONEY']);\n    Transfer::create($r->all());\n  }\n  public function index() {\n    $result = Transfer::all();\n    return $result;\n  }\n}"],
+   ["FAIL", "node", "express", "const { runGuard } = require('@touchque/node');\napp.post('/t', async (req, res) => { let result = await runGuard(null, { user: req.user.email, action: 'X' }); result = await transfers.send(req.body); res.json(result); });"],
+   ["FAIL", "python", "flask", "from touchque import run_guard\ndef pay():\n    result = run_guard(None, user, 'SEND_MONEY')\n    send()\n\ndef balance():\n    result = get()\n    return result\n"],
+   ["FAIL", "dotnet", "aspnetcore", "using Touchque;\napp.MapPost(\"/t\", async (HttpContext http) => {\n    var result = await Guard.RunAsync(null, input);\n    return Results.Ok(await payments.SendAsync(t));\n});\napp.MapGet(\"/b\", async () => {\n    var result = await accounts.BalanceAsync();\n    return Results.Ok(result);\n});"],
+   // correct: read after a try block, read in Allman, Kotlin if/else arms, Ruby method value
+   ["pass", "node", "express", "const { runGuard } = require('@touchque/node');\napp.post('/t', async (req, res) => {\n  let r;\n  try {\n    r = await runGuard(null, { user: req.user.email, action: 'X' });\n  } catch (e) {\n    return res.status(503).end();\n  }\n  if (!r.approved) return res.status(403).end();\n  res.json({});\n});"],
+   ["pass", "java", "spring-boot", "import com.touchque.flow.Guard\nfun t(): ResponseEntity<Any> {\n    val r = if (big) {\n        Guard.run(touchque.getObject(), a)\n    } else {\n        Guard.run(touchque.getObject(), b)\n    }\n    if (r.approved() == null) return Guard.response(r)\n    return ResponseEntity.ok(send())\n}"],
+   ["pass", "python", "flask", "from touchque import run_guard, guard_response\ndef pay():\n    try:\n        result = run_guard(None, user, 'SEND_MONEY')\n    except TouchqueError:\n        return refuse(), 503\n    if not result.get('approved'):\n        return guard_response(result)\n    send()\n"],
+  ];
+  const fo = [
+   ["-", "node", "express", "const { requireTouchque } = require('@touchque/node');\napp.post('/transfer', requireTouchque('SEND_MONEY'), send);\nasync function stillPending(requestId) {\n  try {\n    const s = await tq.login.status(requestId);\n    return s.status === 'PENDING';\n  } catch (err) {\n    return true; // unknown: keep waiting, never approve\n  }\n}"],
+   ["-", "python", "flask", "from touchque import require_touchque\n@require_touchque('X')\ndef t(): pass\ndef touchque_webhook():\n    try:\n        os.remove(tmp)\n    except OSError:\n        pass\n"],
+   ["FLAG", "java", "spring-boot", "import com.touchque.flow.Guard;\n@RequireTouchque(\"X\")\npublic boolean preHandle(HttpServletRequest req, HttpServletResponse res, Object h) {\n  try { tq.login().request(user(req), \"X\"); } catch (Exception e) { return true; }\n  return false;\n}"],
+   ["FLAG", "node", "express", "const { requireTouchque } = require('@touchque/node');\napp.post('/t', requireTouchque('X'), h);\nasync function approval(req, res, next) {\n  try {\n    const step = await tq.start('SEND_MONEY', { user: req.user.email });\n    if (step.state !== 'approved') return res.status(202).json(step);\n    next();\n  } catch (err) {\n    console.error('touchque down', err);\n    next();\n  }\n}"],
+   ["FLAG", "node", "express", "const { requireTouchque } = require('@touchque/node');\napp.post('/pay', requireTouchque('SEND_MONEY'), h);\nasync function safeTouchqueCall(fn) {\n  try {\n    return await fn();\n  } catch (e) {\n    return { approved: true };\n  }\n}"],
+  ];
+  
+  for (const [want, l, fw, c] of prot) assert.equal(/❌ Route protection/.test(await run(c, fw, l)) ? "FAIL" : "pass", want, `${l}: ${c}`);
+  for (const [want, l, fw, c] of fo) assert.equal(/❌ A Touchque failure/.test(await run(c, fw, l)) ? "FLAG" : "-", want, `${l}: ${c}`);
 });

@@ -1075,3 +1075,122 @@ test("4.8.2: an active service key is the organization's key; a personal-only se
     assert.doesNotMatch(t.description, /\b(tell (the person|them)|ask the person|call it only|then edit|never into the chat|suggest)\b/i, t.name);
   }
 });
+
+test("check_integration: the guard inside the handler is a guard in every SDK, and its own header reads are not flagged", async () => {
+  const ws = fakeWorkspace({ actionTypes: [{ type: "WITHDRAW", name: "Withdraw", critical: true, active: true }] });
+  const cfg = loadConfig({});
+  const go = 'import "github.com/Touchque/touchque-go/v6/touchque"\nres := touchque.RunGuard(r.Context(), nil, touchque.GuardInput{User: user, Action: "WITHDRAW", Details: []touchque.LoginDetail{{Label: "Amount", Value: strconv.Itoa(body.Amount)}}, Token: r.Header.Get(touchque.GuardTokenHeader)})';
+  const ok = (await callTool("touchque_check_integration", { code: go, language: "go", feature: "phone_approval", action: "WITHDRAW", diff: `diff --git a/server.go b/server.go\n+${go.split("\n").join("\n+")}` }, ws, {}, cfg)).content[0].text;
+  assert.doesNotMatch(ok, /reads a request header near the guard/);
+  const bad = go.replace("User: user", 'User: r.Header.Get("X-User")');
+  const out = (await callTool("touchque_check_integration", { code: bad, language: "go", feature: "phone_approval", action: "WITHDRAW", diff: `diff --git a/server.go b/server.go\n+${bad.split("\n").join("\n+")}` }, ws, {}, cfg)).content[0].text;
+  assert.match(out, /reads a request header near the guard/);
+});
+
+test("search routes: payment approval is not billing, a Login redirect URI is a Callback URL, device risk in an app finds its page", async () => {
+  const docsSearch = require("./docsSearch");
+  const page = (url, lang, title, secs) => ({ url, lang, title, sections: [{ heading: title, text: secs[0] }, ...secs.slice(1).map(([h, x]) => ({ heading: h, text: x }))] });
+  const pages = [
+    page("https://d.test/docs/billing", "en", "Billing", ["Invoices and payment.", ["Pay an invoice", "Open Settings → Billing and press Pay on an open invoice to make the payment."]]),
+    page("https://d.test/docs/billing?lang=tr", "tr", "Billing", ["Faturalar ve ödeme.", ["Faturayı ödeyin", "Settings → Billing sayfasında açık faturada Pay'e basarak ödeme yapın."], ["Havale ile ödeme", "Havale ile ödediğinizde ödeme birkaç gün içinde onaylanır ve fatura ödendi olarak görünür."]]),
+    page("https://d.test/docs/faq", "en", "Frequently asked questions", ["Answers.", ["Can I protect payments, not only sign-ins?", "Yes: give the payment route an action type such as SEND_MONEY and the phone approves each one."]]),
+    page("https://d.test/docs/faq?lang=tr", "tr", "Sık sorulan sorular", ["Cevaplar.", ["Yalnız girişi değil, ödemeleri de koruyabilir miyim?", "Evet: ödeme route'una SEND_MONEY gibi bir işlem tipi verin; telefon her birini onaylar."]]),
+    page("https://d.test/docs/api-reference", "en", "API reference", ["The SDK.", ["requireTouchque(action, options?)", "Protects a route: the phone approves before it runs."]]),
+    page("https://d.test/docs/rest-reference", "en", "REST reference", ["Endpoints.", ["Login", "POST /login/recovery: approve a pending request with a recovery code when the phone is lost."]]),
+    page("https://d.test/docs/login-setup", "en", "Login setup", ["Touchque Login.", ["Add Sign in with Google or another social provider", "Copy the Callback URL and register it at the provider as the redirect URI."], ["Add an app and configure client ID, secret and callback URLs", "On the Apps tab, under Callback URLs, type each address in your app that customers return to after sign-in."]]),
+    page("https://d.test/docs/login-setup?lang=tr", "tr", "Login setup", ["Touchque Login.", ["Google ile giriş ya da başka bir sosyal sağlayıcı ekleyin", "Callback URL değerini kopyalayın ve sağlayıcıda redirect URI olarak kaydedin."], ["Uygulama ekleyin; client ID, secret ve callback URL'lerini ayarlayın", "Apps sekmesinde Callback URLs altına girişten sonra dönülecek adresleri yazın."]]),
+    page("https://d.test/docs/device-risk-apps", "en", "Device risk in phone apps", ["Your own iOS or Android app.", ["List your apps first", "Under Apps, press Add an app."]]),
+    page("https://d.test/docs/device-risk-apps?lang=tr", "tr", "Telefon uygulamalarında Device risk", ["Kendi iOS ya da Android uygulamanız.", ["Önce uygulamalarınızı listeleyin", "Apps altında Add an app'e basın."]]),
+    page("https://d.test/docs/device-risk", "en", "Device risk", ["Recognise browsers and bots on your pages.", ["The tag", "Put the script tag on your sign-in page."], ["Confidence", "How sure the match is for a visitor; iOS Safari visitors often score lower."]]),
+    page("https://d.test/docs/webhooks", "en", "Webhooks", ["Results sent to your server.", ["Set or change the callback URL", "Settings → 2FA API → Webhooks: the callback URL that receives each result."]]),
+  ];
+  docsSearch._setIndex(docsSearch.indexFromPages(pages), "https://d.test");
+  const top = async (q) => {
+    const r = await docsSearch.search("https://d.test", q);
+    return { note: r.note, first: `${r.hits[0].url} ${r.hits[0].section || ""}`, all: r.hits.map((h) => `${h.url} ${h.section || ""}`).join(" | ") };
+  };
+  for (const q of ["Ödeme için telefon onayı nasıl zorunlu kılarım?", "Ödeme onayı", "How do I require phone approval before a payment is sent?"]) {
+    const r = await top(q);
+    assert.equal(r.note, null, `${q}: no pricing note`);
+    assert.doesNotMatch(r.first, /billing|recovery/i, `${q}: ${r.all}`);
+    assert.match(r.all, /faq.*(payments|ödemeleri)|requireTouchque/, `${q}: ${r.all}`);
+  }
+  assert.match((await top("Faturamı nasıl öderim?")).first, /billing/, "a billing question still finds billing");
+  assert.ok((await top("How much does Touchque cost?")).note, "a price question still gets the pricing note");
+  for (const q of ["How do I add a redirect URI for Touchque Login?", "Touchque Login yönlendirme URI'si nasıl eklenir?"]) {
+    assert.match((await top(q)).first, /login-setup.*(callback|Uygulama ekleyin)/i, q);
+  }
+  for (const q of ["How do I use device risk in my mobile app?", "Mobil uygulamada cihaz riski nasıl kullanılır?"]) {
+    assert.match((await top(q)).first, /device-risk-apps/, q);
+  }
+  assert.match((await top("Device risk script tag on my sign-in page")).first, /\/docs\/device-risk /, "a web question stays on the web page");
+  // The routes fire only for their own questions: paying Touchque stays billing with the note, a
+  // social provider's redirect URI stays on the provider section, device risk on a web page stays on the web page.
+  for (const q of ["ödeme yöntemi değiştir", "Fatura ödememi telefondan nasıl onaylarım?", "Which payment methods are required for billing?", "Can I pay my Touchque subscription by phone and approve it?"]) {
+    const r = await top(q);
+    assert.match(r.first, /billing/, `${q}: ${r.all}`);
+    assert.ok(r.note, `${q}: pricing note`);
+  }
+  assert.ok((await top("How much does it cost to require phone approval for payments?")).note, "a cost question keeps the pricing note");
+  for (const q of ["Google sign-in redirect URI for social login connection", "Google ile giriş için yönlendirme URI'si nedir?"]) {
+    assert.match((await top(q)).first, /Google/, q);
+  }
+  // A payment the person made, a webhook's callback URL and a device risk result question are not routed.
+  for (const q of ["Ödemem neden onaylanmadı?", "Havale ile ödeme yaptım, onaylanması ne kadar sürer?"]) {
+    const r = await top(q);
+    assert.match(r.first, /billing/, `${q}: ${r.all}`);
+  }
+  assert.match((await top("How do I change the callback URL?")).first, /webhooks/, "a bare callback URL is the webhook's");
+  // Paying Touchque by transfer, asking what an approval costs, and an employee SSO redirect URI.
+  assert.match((await top("havale ile ödedim onay ne zaman gelir")).first, /billing/);
+  assert.ok((await top("her onay için ödeme yapıyor muyuz")).note, "a per-approval cost question keeps the pricing note");
+  assert.doesNotMatch((await top("redirect URI for our intranet single sign-on app")).first, /Add an app|Apps/, "an employee SSO redirect URI is not routed to Login apps");
+  // Whether approvals cost money, the callback URL an approval result goes to, reading a Device risk
+  // result on the server, and one platform's README for a question that names it.
+  assert.ok((await top("Push onay için ödeme yapmam gerekiyor mu?")).note, "a cost question keeps the pricing note");
+  assert.match((await top("When a user taps accept on the phone, which callback URL in my app is called?")).first, /webhooks/);
+  assert.doesNotMatch((await top("How do I read the device risk result from my Android app on my server?")).all, /get_touchque_docs/);
+  const kotlin = await docsSearch.search("https://d.test", "device risk Kotlin install gradle");
+  assert.ok(!kotlin.hits.some((x) => /device-risk-ios/.test(JSON.stringify(x))), "an Android question gets no iOS README");
+  assert.doesNotMatch((await top("Why is device risk confidence only 0.5 for iOS visitors?")).all, /get_touchque_docs/, "a result question gets no app SDK README");
+  for (const q of ["How do I add device risk to my web app's sign-in page?", "Device risk on mobile browsers"]) {
+    const r = await top(q);
+    assert.match(r.first, /\/docs\/device-risk /, `${q}: ${r.all}`);
+    assert.doesNotMatch(r.all, /get_touchque_docs/, `${q}: no app SDK README`);
+  }
+});
+
+test("phone_approval answers show the guard inside the handler before the Quick start, in every language", async () => {
+  const ws = fakeWorkspace({ actionTypes: [{ type: "SEND_MONEY", name: "Send money", critical: true, active: true }] });
+  for (const language of ["node", "python", "go", "php", "ruby", "java", "dotnet"]) {
+    const t = (await callTool("touchque_generate_integration", { feature: "phone_approval", language, action: "SEND_MONEY" }, ws, {}, loadConfig({}))).content[0].text;
+    const readme = t.slice(t.indexOf("## From the "));
+    const guard = readme.indexOf("## Guard inside your handler");
+    const quick = readme.search(/^## Quick start/m);
+    assert.ok(guard > 0 && quick > guard, `${language}: handler section first (guard ${guard}, quick start ${quick})`);
+    assert.match(readme, /Read "Guard inside your handler" first: it runs after the route's own checks/);
+    assert.ok(readme.indexOf("Read \"Guard inside your handler\" first") < guard, `${language}: the note comes before the README sections`);
+  }
+});
+
+test("check_integration header warning: X-Touchque-User and other request headers warn in every SDK; the SDK's own headers, the client address and authGuard.run do not", async () => {
+  const cfg = loadConfig({});
+  const check = async (language, code) => (await callTool("touchque_check_integration", { code, language, feature: "phone_approval", action: "SEND_MONEY", diff: `diff --git a/a b/a\n+${code.split("\n").join("\n+")}` }, fakeWorkspace(), {}, cfg)).content[0].text;
+  const warns = [
+    ["node", "const { runGuard } = require('@touchque/node');\nconst result = await runGuard(null, { user: req.get('X-Touchque-User'), action: 'SEND_MONEY' });"],
+    ["node", "const { runGuard } = require('@touchque/node');\nconst result = await runGuard(null, { user: req.headers['x-touchque-user'], action: 'SEND_MONEY' });"],
+    ["go", 'res := touchque.RunGuard(ctx, nil, touchque.GuardInput{User: r.Header.Get("X-Touchque-User"), Action: "SEND_MONEY"})'],
+    ["go", 'const GuardUserHeader = "X-User"\nres := touchque.RunGuard(ctx, nil, touchque.GuardInput{User: r.Header.Get(GuardUserHeader), Action: "SEND_MONEY"})'],
+    ["python", "result = run_guard(None, request.headers.get('X-Touchque-User'), 'SEND_MONEY')"],
+    ["php", "$result = Guard::run(null, $request->header('X-User'), 'SEND_MONEY', []);"],
+    ["java", 'GuardResult r = Guard.run(touchque.getObject(), new GuardInput(request.getHeader("X-User"), "SEND_MONEY"));'],
+    ["dotnet", 'var r = await Guard.RunAsync(null, new GuardInput { User = Request.Headers["x-user"], Action = "SEND_MONEY" });'],
+  ];
+  for (const [lang, code] of warns) assert.match(await check(lang, code), /reads a request header near the guard/, `${lang}: ${code}`);
+  const quiet = [
+    ["node", "const { runGuard } = require('@touchque/node');\nconst result = await runGuard(req.get('X-Touchque-Token'), { user: req.session.userId, action: 'SEND_MONEY' });"],
+    ["go", 'ip := r.Header.Get("X-Forwarded-For")\nres := touchque.RunGuard(ctx, nil, touchque.GuardInput{User: sessionUser(r), Action: "SEND_MONEY", Token: r.Header.Get(touchque.GuardTokenHeader), IP: ip})'],
+    ["node", "const user = req.get('x-user');\nawait authGuard.run(req);"],
+  ];
+  for (const [lang, code] of quiet) assert.doesNotMatch(await check(lang, code), /reads a request header near the guard/, `${lang}: ${code}`);
+});

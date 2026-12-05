@@ -32,6 +32,9 @@ const INTEGRATIONS = {
 };
 
 // What every integration keeps, in this order: the person's working code comes first.
+// A step-up guard in any SDK: the adapters and the guard inside a handler.
+const GUARD_CALL = /requireTouch[Qq]ue|\brunGuard\b|require_touchque|\brun_guard\b|RequireTouch[Qq]ue|touchque\.Require|touchque\.RunGuard|touchque:|(?<!\w)Guard::run\b|(?<!\w)Guard\.run\b|(?<!\w)Guard\.RunAsync\b/;
+
 const CONTRACT = `Integration contract (the person's code comes first):
 1. Before editing, run the project's own tests (and formatter/linter if it has one); note the result.
 2. Change only what this feature needs. Do not rename, reformat, reorder or move existing code, or rewrite existing comments and docs (except a line the change makes untrue).
@@ -510,7 +513,7 @@ async function checkIntegration(ws, args, core) {
   }
 
   const addedText = typeof args.diff === "string" ? args.diff.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.slice(1)).join("\n") : "";
-  const guarded = /requireTouch[Qq]ue|runGuard|require_touchque|run_guard|RequireTouch[Qq]ue|touchque\.Require|touchque:/.test(`${code}\n${addedText}`);
+  const guarded = GUARD_CALL.test(`${code}\n${addedText}`);
   const types = [...new Set([...(args.action ? [String(args.action).trim()] : []), ...actionTypesIn(`${code}\n${addedText}`)])];
   if (guarded && !types.length && !args.action) info("No action type found in the code: pass action so it can be checked against the workspace");
   if (types.length && !Array.isArray(setup.actionTypes)) info("Action types could not be read just now.");
@@ -533,8 +536,14 @@ async function checkIntegration(ws, args, core) {
   if (/passkey|webauthn/i.test(code) && !setup.passkey.error) info(setup.passkey.rpId ? `Passkey domain: ${setup.passkey.rpId}` : "No passkey domain of your own (passkeys use Touchque's domain; set yours in the dashboard → 2FA API → App user policy)");
   // Where the approved user and the details come from.
   const scan = addedText || code;
-  if (/requireTouch[Qq]ue|runGuard|require_touchque|run_guard|RequireTouch[Qq]ue|touchque\.Require|touchque:/.test(scan)) {
-    if (/req\.headers\[|req\.get\(\s*['"]x-|req\.header\(|r\.Header\.Get\(|request\.headers(\.get)?\[?\(?\s*['"]x-/i.test(scan)) warn("The code reads a request header near the guard: the approved user must come from the server-side session, never from a header");
+  if (GUARD_CALL.test(scan)) {
+    // The guard's own headers (X-Touchque-Token, -Offline, -Code ...) and the User-Agent are read on purpose.
+    const headerRead = /req\.headers\[|req\.get\(\s*['"]x-|req\.header\(|r\.Header\.Get\(|request\.headers(\.get)?\[?\(?\s*['"]x-|->header\(\s*['"]|->headers->get\(\s*['"]|getHeader\(\s*"|Headers\[\s*"|\bh\[\s*"x-/gi;
+    // The read itself plus its argument. Fine: the guard's own headers by their exact names (never X-Touchque-User,
+    // the client-sent user header), the SDKs' constants for them, and what apps read for other reasons (the User-Agent,
+    // the proxy's address, the session cookie or token).
+    const ownHeader = /^[^(\[]*[(\[]\s*['"]?(?:x-touchque-(?:token|offline|code|code-type|browser)\b|GUARD_HEADERS\.\w+|touchque\.Guard(?:Token|Offline|Code|CodeType|Browser)Header\b|Guard\.(?:Token|Offline|Code|CodeType)Header\b|Guard::(?:TOKEN|OFFLINE|CODE|CODE_TYPE|BROWSER)_HEADER\b|user-?agent\b|x-forwarded-for\b|x-real-ip\b|authorization\b|cookie\b)/i;
+    if ([...scan.matchAll(headerRead)].some((m) => !ownHeader.test(scan.slice(m.index, m.index + m[0].length + 60)))) warn("The code reads a request header near the guard: the approved user must come from the server-side session, never from a header");
     if (/details[\s\S]{0,160}(req\.body|request\.(get_)?json|r\.Body|r\.FormValue|\$request->input)/.test(scan)) warn("details are built from the request body: build them from values the route already validated (the guard can run before your own checks)");
   }
 
@@ -881,7 +890,7 @@ async function call(name, args, ws, core, config) {
       if (part) frontend += `\n\n## From the ${packageOf(lang)} README\n${cap(part, 3500)}`;
     }
     const sectionsText = sectionsFor(args.language, args.feature, fe && fe !== "none" ? MATERIAL_BUDGET.withFrontend : MATERIAL_BUDGET.plain, args.framework);
-    return text(`# ${spec.label}, ${sdk.label}${args.framework ? ` (${args.framework})` : ""}\n${before.length ? `\nBefore this works:\n${before.map((b) => `- ${b}`).join("\n")}\n` : ""}\nWorkspace: ${json(facts)}\n\n${CONTRACT}${login ? "\nTouchque Login: keep the existing sign-in; link a Touchque account to an existing user by verified email (ask the person what to do with new ones); regenerate the existing session after the callback; keep the client secret in an env var; show the callback's error to the user." : ""}${guardNote}${frontend}\nDocs: ${config.docsUrl}${spec.docs}\n\n## From the ${sdk.package} README\n${sectionsText}`);
+    return text(`# ${spec.label}, ${sdk.label}${args.framework ? ` (${args.framework})` : ""}\n${before.length ? `\nBefore this works:\n${before.map((b) => `- ${b}`).join("\n")}\n` : ""}\nWorkspace: ${json(facts)}\n\n${CONTRACT}${login ? "\nTouchque Login: keep the existing sign-in; link a Touchque account to an existing user by verified email (ask the person what to do with new ones); regenerate the existing session after the callback; keep the client secret in an env var; show the callback's error to the user." : ""}${guardNote}${frontend}\nDocs: ${config.docsUrl}${spec.docs}\n\n## From the ${sdk.package} README\n${args.feature === "phone_approval" ? "Read \"Guard inside your handler\" first: it runs after the route's own checks, with details from values the route already validated (rule 4). The Quick start after it shows the adapter, which runs before the handler; its example takes details from the request for brevity: use the adapter only on a route with no checks of its own, and never copy details from the raw request.\n\n" : ""}${sectionsText}`);
   }
 
   if (name === "touchque_check_integration") return text(await checkIntegration(ws, args, core));

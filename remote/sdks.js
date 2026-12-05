@@ -174,7 +174,9 @@ function languageFromFiles(files = []) {
 // in a long section (Node's "Framework adapters") and another in its quick start.
 const GUARD_PARTS = { sub: /^(your own error shape|refusals in your|no api key|without (api keys|an api key)|refusal headers)/ };
 const FEATURE_SECTIONS = {
-  phone_approval: [/^install/, /^setup/, /^quick start/, /^action types/, /^guard inside your handler/, GUARD_PARTS, /^refusal headers/, /^testing your routes/, /^framework adapters/, /^relay/, /^the three primitives/],
+  // The guard inside the handler comes before the Quick start: it runs after the route's own checks (contract rule 4),
+  // while the Quick start's adapter runs before the handler and its example reads details from the request.
+  phone_approval: [/^install/, /^setup/, /^guard inside your handler/, /^quick start/, /^action types/, GUARD_PARTS, /^refusal headers/, /^testing your routes/, /^framework adapters/, /^relay/, /^the three primitives/],
   passkeys: [/^install/, /^setup/, /^passkeys/, /^relay/],
   touchque_login: [/^install/, /^setup/, /^touchque login/],
   webhooks: [/^setup/, /^webhooks/],

@@ -132,20 +132,398 @@ const FRAMEWORK_LANGUAGE = {
 // drive the unscored device-proof advisories (SDK 3.2.0).
 // SDK 5.0 spells every name Touchque (requireTouchque, Touchque\\, RequireTouchque…); 4.x and older
 // spell them Touchque. Until 5.0 is on every registry, the patterns take both (Touch[Qq]ue).
+// The code with comments and string contents blanked (same length, newlines kept), so braces, keywords and calls
+// are read from code only. ' and " strings end at a line end; ` (JS/Go) and Python's triple quotes may span lines.
+// A backslash escapes the next character in every string except Go's raw `...` strings.
+function maskCode(code, language) {
+  const hashComment = language === "python" || language === "ruby" || language === "php";
+  const slashComment = language !== "python" && language !== "ruby";
+  const out = code.split("");
+  const blank = (from, to) => { for (let k = from; k < to; k++) if (out[k] !== "\n") out[k] = " "; };
+  const n = code.length;
+  let i = 0;
+  while (i < n) {
+    const c = code[i];
+    if ((slashComment && c === "/" && code[i + 1] === "/") || (hashComment && c === "#" && !(language === "php" && code[i + 1] === "["))) {
+      let j = code.indexOf("\n", i);
+      if (j < 0) j = n;
+      blank(i, j); i = j; continue;
+    }
+    if (slashComment && c === "/" && code[i + 1] === "*") {
+      let j = code.indexOf("*/", i + 2);
+      j = j < 0 ? n : j + 2;
+      blank(i, j); i = j; continue;
+    }
+    if (language === "python" && (code.startsWith('"""', i) || code.startsWith("'''", i))) {
+      let j = code.indexOf(code.slice(i, i + 3), i + 3);
+      j = j < 0 ? n : j + 3;
+      blank(i + 3, Math.max(i + 3, j - 3)); i = j; continue;
+    }
+    if (c === '"' || c === "'" || (c === "`" && (language === "node" || language === "go"))) {
+      const raw = c === "`" && language === "go";
+      let j = i + 1;
+      while (j < n && code[j] !== c) {
+        if (code[j] === "\\" && !raw) j++;
+        else if (code[j] === "\n" && c !== "`") break;
+        j++;
+      }
+      blank(i + 1, Math.min(j, n)); i = j + 1; continue;
+    }
+    i++;
+  }
+  return out.join("");
+}
+
+// For each opening bracket in masked code, the index of its matching closing one (or -1). One pass per kind.
+function bracketMatches(masked, open, close) {
+  const match = new Int32Array(masked.length).fill(-1);
+  const stack = [];
+  for (let i = 0; i < masked.length; i++) {
+    if (masked[i] === open) stack.push(i);
+    else if (masked[i] === close && stack.length) match[stack.pop()] = i;
+  }
+  return match;
+}
+
+// A catch around a Touchque call that lets the request through when Touchque fails ("fail open"): the protected
+// action then runs without an approval. The Touchque call must be in the try itself, or the try must be the body of
+// a wrapper whose name says Touchque or guard (safeTouchqueCall). Comments and strings are not read, so a comment
+// that says "never fail open" is not a finding, and a try nested inside the handler (a best-effort log or rollback)
+// is left out of the handler. next(err), a 4xx/5xx answer and a re-throw are not fail-open.
+// Only a call that asks for an approval counts (a guard, or login request / verify / status / wait), not any other
+// Touchque call: a catch around defining an action type at startup or verifying a webhook guards nothing.
+const TOUCHQUE_CALL = /(?:\.|->)\s*[Ll]ogin\s*(?:\(\s*\))?\s*(?:\.|->)\s*(?:[Rr]equest|[Vv]erify|[Ss]tatus|[Ww]aitForApproval|[Ww]ait_for_approval)|\$?\b(?:tq|touchque|touchqueClient|touchque_client)\s*(?:\.|->)\s*(?:start|Start|complete|Complete|check|Check)(?:Async)?\s*\(|\brunGuard\b|\brun_guard\b|\bRunGuard\b|\brequireTouch[Qq]ue\b|\brequire_touchque\b|\bGuard(?:::|\.)(?:run|RunAsync)\b/g;
+const WRAPPER = /(?:\bfunction\s+|\bdef\s+|\bfunc\s+(?:\([^)\n]{0,80}\)\s*)?|(?:const|let|var)\s+|(?:public|private|protected|static|async)\s+[\w<>[\],\s]{0,60}?)\w*(?:touch[qQ]ue|Touch[Qq]ue|[Gg]uard)\w*\s*(?:=|\()/;
+const FAIL_OPEN_COMMON = [
+  String.raw`\bnext\s*\(\s*\)`, // Express, .NET app.Use: next() with no error
+  String.raw`\$next\s*\(\s*\$request\b`, String.raw`\$handler\s*->\s*handle\s*\(`, // Laravel, PSR-15
+  String.raw`\b_?next\s*\(\s*(?:context|ctx|httpContext)\s*\)`, String.raw`\b_?next\s*\.\s*Invoke\s*\(`, String.raw`\bnext\.ServeHTTP\s*\(`, // .NET, Go
+  String.raw`\bget_response\s*\(`, String.raw`\bcall_next\s*\(`, String.raw`\breturn\s+(?:await\s+)?\w+\s*\([^)\n]*\*\w+`, // Django, FastAPI, decorators
+  String.raw`@app\.call\s*\(`, String.raw`\bchain\.doFilter\s*\(`, String.raw`\bproceed\s*\(\s*\)`, // Rack, servlet filter, AOP
+  String.raw`\bResponseEntity\.ok\s*\(`, String.raw`\bResults\.Ok\s*\(`, String.raw`\breturn\s+Ok\s*\(`, // a 200 answer from the catch
+  String.raw`\bapproved\s*[:=]\s*(?:true|True)\b`, String.raw`^\s*pass\s*$`,
+];
+// "return true" from a catch lets the request through only in an approval predicate or an interceptor (preHandle,
+// isApproved, canProceed ...); elsewhere it can mean "keep waiting".
+const RETURN_TRUE = /\breturn\s+(?:true|True)\s*;?\s*$/m;
+const PREDICATE = /(?:prehandle|approv|allow|permit|authori[sz]|can_?proceed|is_?verified|should_?proceed)/i;
+const FAIL_OPEN = new RegExp(FAIL_OPEN_COMMON.join("|"), "m");
+const FAIL_OPEN_RUBY = new RegExp([...FAIL_OPEN_COMMON, String.raw`\byield\b`].join("|"), "m"); // a Rails around filter's yield
+const IMPORT_LINE = /^[ \t]*(?:import|from|require|use|using|package)\b[^\n]*$/gm;
+const MAX_HANDLER = 4000;
+
+function failOpenCatches(code, language) {
+  if (code.length > 400000) return [];
+  const masked = maskCode(code, language);
+  const failOpen = language === "ruby" ? FAIL_OPEN_RUBY : FAIL_OPEN;
+  // Where the Touchque calls are (import lines left out), so "is there one between a and b" is a binary search.
+  const calls = [...masked.replace(IMPORT_LINE, (l) => " ".repeat(l.length)).matchAll(TOUCHQUE_CALL)].map((m) => m.index);
+  const callBetween = (a, b) => {
+    let lo = 0;
+    let hi = calls.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (calls[mid] < a) lo = mid + 1; else hi = mid; }
+    return lo < calls.length && calls[lo] < b;
+  };
+  const found = [];
+  // The handler is read from the masked code (nested try regions blanked) and quoted from the original.
+  const consider = (tryStart, bodyFrom, bodyTo, from, to, nested) => {
+    if (found.length >= 5) return;
+    const head = masked.slice(Math.max(0, tryStart - 200), tryStart).split("\n").slice(-3).join("\n");
+    const wrapper = head.match(WRAPPER);
+    const wraps = wrapper && /(?:call|approv|request|safe|run|step|ask|guard)\w*\s*(?:=|\()$/i.test(wrapper[0]) && !/webhook|callback/i.test(wrapper[0]);
+    if (!callBetween(bodyFrom, bodyTo) && !wraps) return;
+    to = Math.min(to, from + MAX_HANDLER);
+    let text = masked.slice(from, to);
+    for (const [a, b] of nested) if (a >= from && b <= to) text = text.slice(0, a - from) + " ".repeat(b - a) + text.slice(b - from);
+    let m = failOpen.exec(text);
+    if (!m && RETURN_TRUE.test(text)) {
+      // The function that holds the try: its name says whether "return true" means "approved".
+      const fn = [...masked.slice(Math.max(0, tryStart - 1500), tryStart).matchAll(/(?:\bfunction\s+|\bdef\s+|\bfunc\s+(?:\([^)\n]{0,80}\)\s*)?|\bfun\s+|\b(?:boolean|bool|Boolean|async)\s+|\b(?:public|private|protected)\s+[\w<>[\],\s]{0,60}?)(\w+)\s*\(/g)].pop();
+      if (fn && PREDICATE.test(fn[1])) m = RETURN_TRUE.exec(text);
+    }
+    if (!m) return;
+    const lineAt = from + text.lastIndexOf("\n", m.index) + 1;
+    const eol = code.indexOf("\n", lineAt);
+    found.push(code.slice(lineAt, eol < 0 ? code.length : eol).trim().slice(0, 80));
+  };
+  if (language === "python" || language === "ruby") {
+    // By indentation: an except/rescue line, the lines indented under the try above it, and the lines under it.
+    const lines = masked.split("\n");
+    const indent = (l) => l.match(/^[ \t]*/)[0].replace(/\t/g, "    ").length;
+    const handlerRe = language === "python" ? /^\s*except\b[^:\n]*:(.*)$/ : /^\s*rescue\b(.*)$/;
+    const openRe = language === "python" ? /^\s*try\s*:\s*$/ : /^\s*(?:begin\b|def\b)/;
+    const tryRe = language === "python" ? /^\s*try\s*:\s*$/ : /^\s*begin\b/;
+    const tailRe = language === "python" ? /^\s*(?:except|else|finally)\b/ : /^\s*(?:rescue|else|ensure|end)\b/;
+    let at = 0;
+    const starts = lines.map((l) => { const s = at; at += l.length + 1; return s; });
+    const lineEnd = (k) => starts[k] + lines[k].length;
+    // A try nested at indent t: from its line through its except/rescue/else/finally blocks.
+    const nestedFrom = (k, stop) => {
+      const t = indent(lines[k]);
+      let last = k;
+      for (let j = k + 1; j <= stop; j++) {
+        if (!lines[j].trim()) continue;
+        if (indent(lines[j]) > t || (indent(lines[j]) === t && tailRe.test(lines[j]))) last = j;
+        else break;
+      }
+      return [starts[k], lineEnd(last)];
+    };
+    let considered = 0;
+    for (let k = 0; k < lines.length && considered < 2000; k++) {
+      const h = lines[k].match(handlerRe);
+      if (!h) continue;
+      const base = indent(lines[k]);
+      let last = k;
+      for (let j = k + 1; j < lines.length && j <= k + 60; j++) {
+        if (!lines[j].trim()) continue;
+        if (indent(lines[j]) <= base) break;
+        last = j;
+      }
+      let bodyEnd = k;
+      let opened = -1;
+      for (let j = k - 1; j >= 0 && j >= k - 300; j--) {
+        if (!lines[j].trim()) continue;
+        if (indent(lines[j]) > base) continue;
+        if (handlerRe.test(lines[j])) { bodyEnd = j; continue; } // an earlier except/rescue of the same try
+        if (openRe.test(lines[j])) opened = j;
+        break;
+      }
+      const hFrom = lineEnd(k) - h[1].length;
+      const hTo = lineEnd(last);
+      if (opened < 0 || !masked.slice(hFrom, hTo).trim()) continue;
+      considered++;
+      const nested = [];
+      for (let j = k + 1; j <= last; j++) if (tryRe.test(lines[j])) { const r = nestedFrom(j, last); nested.push(r); while (j < last && starts[j + 1] < r[1]) j++; }
+      consider(starts[opened], starts[opened], starts[bodyEnd], hFrom, hTo, nested);
+    }
+    return found;
+  }
+  const brace = bracketMatches(masked, "{", "}");
+  // Every try { } with its catch { } and finally { } blocks: [try start, end of the last block, [handlers]].
+  const tries = [];
+  for (const m of masked.matchAll(/\btry\s*\{/g)) {
+    if (tries.length >= 2000) break;
+    const open = m.index + m[0].length - 1;
+    const close = brace[open];
+    if (close < 0) continue;
+    const handlers = [];
+    const tailRe = /\s*(?:catch\b\s*(?:\([^)\n]{0,300}\))?\s*(?:when\s*\([^)\n]{0,200}\)\s*)?|finally\s*)\{/y;
+    let pos = close + 1;
+    for (;;) {
+      tailRe.lastIndex = pos;
+      const c = tailRe.exec(masked);
+      if (!c) break;
+      const hOpen = tailRe.lastIndex - 1;
+      const hClose = brace[hOpen];
+      if (hClose < 0) break;
+      if (/catch/.test(c[0])) handlers.push([hOpen + 1, hClose]);
+      pos = hClose + 1;
+    }
+    tries.push({ start: m.index, open, close, end: pos, handlers });
+  }
+  for (const t of tries) {
+    for (const [from, to] of t.handlers) {
+      const nested = tries.filter((u) => u.start > from && u.end <= to && u.start < from + MAX_HANDLER).map((u) => [u.start, u.end]);
+      consider(t.start, t.open + 1, t.close, from, to, nested);
+    }
+  }
+  if (language === "go") {
+    // x, err := <Touchque call>  then  if err != nil { ... }   (also: if _, err := <call>; err != nil { ... })
+    let considered = 0;
+    for (const m of masked.matchAll(/\bif\s+([^\n{]{0,300}?)\berr\s*!=\s*nil\s*\{/g)) {
+      if (++considered > 2000) break;
+      const open = m.index + m[0].length - 1;
+      const close = brace[open];
+      if (close < 0) continue;
+      const lineStart = masked.lastIndexOf("\n", m.index - 1);
+      const prevStart = lineStart < 0 ? 0 : masked.lastIndexOf("\n", lineStart - 1) + 1;
+      const [a, b] = /\berr\s*:?=/.test(m[1]) ? [m.index, open] : /\berr\s*:?=/.test(masked.slice(prevStart, Math.max(0, lineStart))) ? [prevStart, lineStart] : [0, 0];
+      consider(0, a, b, open + 1, close, []);
+    }
+  }
+  return found;
+}
+
+// Whether each call of the guard inside the handler uses its result: returned, passed on, tested, chained, the
+// value of an assigned block or a method body (Ruby, Kotlin), or assigned to a name the same function reads after
+// the call. A call whose value is dropped (a statement of its own, or Go's "_ =") protects nothing.
+function ignoredGuardCalls(code, language, callRe) {
+  const masked = maskCode(code, language);
+  const paren = bracketMatches(masked, "(", ")");
+  const brace = bracketMatches(masked, "{", "}");
+  const indentBased = language === "python" || language === "ruby";
+  const indentOf = (l) => l.match(/^[ \t]*/)[0].replace(/\t/g, "    ").length;
+  const lineAt = (i) => { const s = masked.lastIndexOf("\n", i - 1) + 1; const e = masked.indexOf("\n", i); return [s, e < 0 ? masked.length : e]; };
+  // The unmatched "{" before i (or -1), at most 400 KB back: the block that holds i.
+  const openerBefore = (i) => {
+    let depth = 0;
+    for (let k = i - 1; k >= 0; k--) {
+      if (masked[k] === "}") depth++;
+      else if (masked[k] === "{") { if (depth === 0) return k; depth--; }
+    }
+    return -1;
+  };
+  // The text that opens a block: before its "{" on the same line, or the line above when "{" stands alone.
+  const headOf = (open) => {
+    const [ls] = lineAt(open);
+    const same = masked.slice(Math.max(ls, open - 200), open);
+    if (same.trim()) return same;
+    const [ps] = lineAt(Math.max(0, ls - 1));
+    return masked.slice(Math.max(ps, ls - 201), Math.max(0, ls - 1));
+  };
+  const CONTROL = language === "go"
+    ? /(?:\b(?:if|for|switch|select|else)\b[^{]*|\bfunc\b[^{]*\)\s*\w*\s*|\bdefault\s*:|\bcase\b[^:]*:)\s*$/
+    : /(?:\btry|\belse|\bfinally|\bdo|\bcatch\b(?:\s*\([^)]*\))?|\b(?:if|for|foreach|while|switch|using|lock|synchronized|when)\s*\(.*\))\s*$/;
+  // Where a later read of the result counts: to the end of the enclosing function (brace languages: the block that
+  // holds the call, widened over if/else/try/loop blocks; Python/Ruby: the enclosing def), else to the end of file.
+  const scopeEnd = (i) => {
+    if (indentBased) {
+      const lines = masked.slice(0, i).split("\n");
+      const ci = indentOf(lines[lines.length - 1]);
+      let defIndent = -1;
+      for (let j = lines.length - 2, lim = 0; j >= 0 && lim < 2000; j--, lim++) {
+        if (!lines[j].trim() || indentOf(lines[j]) >= ci) continue;
+        if (/^\s*(?:async\s+)?def\b/.test(lines[j])) { defIndent = indentOf(lines[j]); break; }
+      }
+      if (defIndent < 0) return masked.length;
+      const re = /\n([ \t]*)(\S)/g;
+      re.lastIndex = masked.indexOf("\n", i) < 0 ? masked.length : masked.indexOf("\n", i);
+      for (let m; (m = re.exec(masked)) && re.lastIndex < masked.length + 1;) {
+        if (m[1].replace(/\t/g, "    ").length <= defIndent && !(language === "ruby" && /^\s*(?:rescue|ensure)\b/.test(masked.slice(m.index + 1, m.index + 40)))) return m.index;
+      }
+      return masked.length;
+    }
+    let open = openerBefore(i);
+    for (let n = 0; open >= 0 && n < 20; n++) {
+      const head = headOf(open);
+      if (!CONTROL.test(head.replace(/^\s*\}?\s*/, ""))) break;
+      open = openerBefore(open);
+    }
+    return open < 0 || brace[open] < 0 ? masked.length : brace[open];
+  };
+  // Ruby / Kotlin: a call that ends its block is the block's value when the block is assigned or is a method body.
+  const blockValue = (i) => {
+    if (indentBased) {
+      const lines = masked.slice(0, i).split("\n");
+      let k = lines.length - 1;
+      let ind = indentOf(lines[k]);
+      if (/^\s*(?:when|elsif|else|in)\b/.test(lines[k])) ind = indentOf(lines[k]); // a one-line arm: go to its head
+      for (let j = k - 1, lim = 0; j >= 0 && lim < 400; j--, lim++) {
+        if (!lines[j].trim() || indentOf(lines[j]) >= ind) continue;
+        if (/^\s*(?:when|elsif|else|in|rescue|ensure)\b/.test(lines[j])) { ind = indentOf(lines[j]) + 1; continue; }
+        const prev = j > 0 ? lines[j - 1] : "";
+        return /^\s*def\b|=\s*(?:case|if|unless|begin)\b|\bdo\s*(?:\|[^|]*\|)?\s*$|\{\s*(?:\|[^|]*\|)?\s*$|->/.test(lines[j]) || /=\s*$/.test(prev) && /^\s*(?:case|if|unless|begin)\b/.test(lines[j]);
+      }
+      return false;
+    }
+    let open = openerBefore(i);
+    for (let n = 0; open >= 0 && n < 6; n++) {
+      const head = headOf(open);
+      if (/^\s*\}/.test(head)) { // "} else {", "} catch (e: X) {": the arm of an expression begun above
+        const close = masked.lastIndexOf("}", open - 1);
+        let depth = 0;
+        let k = close - 1;
+        for (; k >= 0; k--) { if (masked[k] === "}") depth++; else if (masked[k] === "{") { if (depth === 0) break; depth--; } }
+        open = k;
+        continue;
+      }
+      return /\bfun\b|=\s*(?:try|if|when|run)\b|=\s*$|->\s*$/.test(head);
+    }
+    return false;
+  };
+  // Whether position b (after a) is in a's block or a block around it, not in a sibling branch.
+  const sameBlock = (a, b) => {
+    if (indentBased) {
+      const between = masked.slice(lineAt(a)[0], lineAt(b)[0]).split("\n");
+      const ia = indentOf(between[0]);
+      return between.slice(1).every((l) => !l.trim() || indentOf(l) >= ia) && indentOf(masked.slice(lineAt(b)[0], b)) <= ia;
+    }
+    const ob = openerBefore(b);
+    return ob < 0 || (ob <= a && brace[ob] >= a);
+  };
+  const ignored = [];
+  // Real handlers have a few calls: past 50, the rest are not read (it keeps a hostile input linear).
+  for (const m of [...masked.matchAll(new RegExp(callRe.source, "g"))].slice(0, 50)) {
+    const callEnd = paren[m.index + m[0].length - 1];
+    const after = callEnd < 0 ? masked.slice(m.index + m[0].length) : masked.slice(callEnd + 1);
+    const [lineStart0] = lineAt(m.index);
+    const lineStart = Math.max(lineStart0, m.index - 300);
+    const before = masked.slice(lineStart, m.index).replace(/(?:\\?Touch[qQ]ue(?:\\|::)|touchque\.)+$/, "").replace(/\s+$/, "").replace(/\bawait$/, "").replace(/\s+$/, "");
+    let start = !before.trim() || /[{};]$/.test(before) || (language === "ruby" && /\b(?:begin|then|else|do)$/.test(before));
+    if (start && !before.trim()) {
+      // A statement split over lines ("const result =\n  await runGuard("): the end of the previous line says.
+      const prevEnd = Math.max(0, lineStart - 1);
+      const prev = masked.slice(Math.max(masked.lastIndexOf("\n", prevEnd - 1) + 1, prevEnd - 300), prevEnd).replace(/\s+$/, "");
+      const cont = language === "python"
+        ? /(?:[=(,![+\-*/%|&^<>\\]|\breturn|\byield|\band|\bor|\bnot|\blambda[^:]*:)$/
+        : /(?:[=(,![?:+\-*/%|&^<>\\]|\breturn|=>|\byield|\band|\bor|\bnot)$/;
+      if (cont.test(prev)) start = false;
+    }
+    if (start) {
+      // Its value is still used when an operator, a member call (.then), a comma or a closing bracket follows it
+      // (also on the next line), or a keyword on the same line ("... if x", "is None"); in Ruby and Kotlin, when it
+      // ends an assigned block or a method body.
+      if (/^(?:\?\.|\.(?!catch\b)|\[|[,)\]]|\|\||&&|\?\?|[=!<>]=)/.test(after.trimStart())) continue;
+      if (/^[ \t]*(?:is|and|or|if|unless)\b/.test(after)) continue;
+      const next = after.replace(/^[ \t]*(?:\n\s*)?/, "");
+      if ((language === "ruby" || language === "java") && !/^[ \t]*;/.test(after) && /^(?:\}|end\b|rescue\b|else\b|elsif\b|when\b|in\b|ensure\b|catch\b|\))/.test(next) && blockValue(m.index)) continue;
+      ignored.push(m.index);
+      continue;
+    }
+    // name = call / name: Type = call / { a, b } = call / a, b := call
+    const assign = before.match(/(?:^|[\s(,;])(\{[^}]*\}|\[[^\]]*\]|[$\w]+(?:\s*,\s*[$\w]+)*)(?:\s*:\s*[\w.$<>[\]|?, ]+?)?\s*:?=$/);
+    if (!assign) continue; // returned, tested, passed as an argument, chained: used
+    // (r := call).x / (r = call)[k] / r := call.get(...): the value is used in the same expression.
+    if (/\(\s*(?:\{[^}]*\}|[$\w]+)(?:\s*:\s*[\w.$<>[\]|?, ]+?)?\s*:?=$/.test(before) || /^(?:\?\.|\.|\[)/.test(after.trimStart())) continue;
+    const names = assign[1].replace(/[{}[\]]/g, "").split(",")
+      .map((x) => x.trim().split(/\s*:\s*/).pop().split(/\s*=\s*/)[0].trim())
+      .filter((x) => x && x !== "_" && x !== "err");
+    // A later read of the name in the same function; not an object key ({ r: 1 }) except in Python ("if not r:"),
+    // and not a new assignment (r = ...).
+    const key = language === "python" ? "" : String.raw`|\s*:(?!:)`;
+    const scope = after.slice(0, Math.max(0, scopeEnd(m.index) - (masked.length - after.length)));
+    const read = names.some((name) => {
+      const n = name.replace(/\$/g, "\\$");
+      // Reads after a new assignment in the call's own block (or one around it) are of the new value; one in a
+      // sibling branch (catch, else, except) is not.
+      const offset = masked.length - after.length;
+      let cut = scope.length;
+      for (const r of scope.matchAll(new RegExp(`(?<![\\w$.])${n}\\s*:?=(?![=~>])`, "g"))) {
+        if (sameBlock(m.index, offset + r.index)) { cut = r.index; break; }
+      }
+      return new RegExp(`(?<![\\w$.])${n}(?![\\w$]|\\s*:?=(?![=~>])${key})`).test(scope.slice(0, cut));
+    });
+    if (!read) ignored.push(m.index);
+  }
+  return ignored;
+}
+
+// The guard inside a handler, per SDK. Called with its result dropped, it protects nothing.
+const HANDLER_GUARD = {
+  node: /\brunGuard\s*\(/,
+  python: /\brun_guard\s*\(/,
+  go: /\btouchque\.RunGuard\s*\(/,
+  php: /(?<![\w$>])Guard::run\s*\(/,
+  ruby: /(?<![\w.])Guard\.run\s*\(/,
+  java: /(?<![\w.])Guard\.run\s*\(/,
+  dotnet: /(?<![\w.])Guard\.RunAsync\s*\(/,
+};
+
 const VALIDATION_PATTERNS = {
   node: {
-    guardName: "requireTouchque/withTouchque/touchqueRouter",
+    guardName: "requireTouchque/withTouchque/runGuard/touchqueRouter",
     import: /require\s*\(\s*['"]@touchque\/node['"]\s*\)|from\s+['"]@touchque\/node['"]/,
     // runGuard: the same guard run inside a handler, after the handler's own checks.
     stepUpGuard: /requireTouch[Qq]ue\s*\(|withTouch[Qq]ue\s*\(|touchqueRouter\s*\(|\brunGuard\s*\(/,
     legacyGuard: /tq\.protect\(|touchqueMiddleware|tqMiddleware|tq\.middleware/,
     syncVerify: /\.login\.verify\s*\(/,
     oldActionTypes: { re: /\.actions\s*\.\s*define\s*\(/, now: "tq.actionTypes.define(...)" },
-    hardcodedSecret: /apiSecret\s*[:=]\s*['"][a-zA-Z0-9]{10,}['"]|apiKey\s*[:=]\s*['"]tq_[a-zA-Z0-9]{10,}['"]/,
+    hardcodedSecret: /apiSecret\s*[:=]\s*['"][A-Za-z0-9_-]{10,}['"]|apiKey\s*[:=]\s*['"]tq_[A-Za-z0-9_-]{10,}['"]/,
     // new Touchque() with no options reads TQ_API_KEY / TQ_API_SECRET itself.
     // new Touchque() with no options, and the guard with no client, read TQ_API_KEY / TQ_API_SECRET themselves.
     // The guard and the router use the SDK's default client, which reads TQ_API_KEY / TQ_API_SECRET itself.
-    envVar: /process\.env\.|env\[|new\s+Touch[Qq]ue\s*\(\s*\)|requireTouch[Qq]ue\s*\(|withTouch[Qq]ue\s*\(|touchqueRouter\s*\(/,
+    // runGuard(null, ...) and getDefaultClient() use the default client, built from the environment (SDK 5.2+).
+    envVar: /process\.env\.|env\[|new\s+Touch[Qq]ue\s*\(\s*\)|requireTouch[Qq]ue\s*\(|withTouch[Qq]ue\s*\(|touchqueRouter\s*\(|\brunGuard\s*\(\s*(?:null|undefined)\b|\bgetDefaultClient\s*\(/,
     errorHandling: /catch|try\s*{|\.catch\s*\(/,
     offlineChallenge: /\.offline\s*\.\s*challenge\s*\(/,
     offlineLinked: /\brequestId\b/,
@@ -157,7 +535,7 @@ const VALIDATION_PATTERNS = {
     },
   },
   python: {
-    guardName: "@require_touchque / RequireTouchque / relay (touchque_relay_blueprint/_router/_view/_urls, RelayHandler)",
+    guardName: "@require_touchque / RequireTouchque / run_guard / relay (touchque_relay_blueprint/_router/_view/_urls, RelayHandler)",
     import: /from\s+touchque(\.\w+)*\s+import|import\s+touchque\b/,
     // The relay adapters (Flask blueprint, FastAPI router, Django view/urls)
     // and the framework-agnostic RelayHandler run the same guard for POST
@@ -166,7 +544,7 @@ const VALIDATION_PATTERNS = {
     legacyGuard: null,
     syncVerify: /\.login\.verify\s*\(/,
     oldActionTypes: { re: /\.actions\s*\.\s*define\s*\(/, now: "tq.action_types.define(...)" },
-    hardcodedSecret: /api_secret\s*=\s*['"][a-zA-Z0-9]{10,}['"]|api_key\s*=\s*['"]tq_[a-zA-Z0-9]{10,}['"]/,
+    hardcodedSecret: /api_secret\s*=\s*['"][A-Za-z0-9_-]{10,}['"]|api_key\s*=\s*['"]tq_[A-Za-z0-9_-]{10,}['"]/,
     envVar: /os\.environ|os\.getenv\s*\(|\bTouch[Qq]ue\s*\(\s*\)|@?require_touchque\s*\(|RequireTouch[Qq]ue\s*\(|get_default_client\s*\(|\brun_guard\s*\(/,
     errorHandling: /try\s*:|except\b/,
     offlineChallenge: /\.offline\s*\.\s*challenge\s*\(/,
@@ -179,20 +557,21 @@ const VALIDATION_PATTERNS = {
     },
   },
   php: {
-    guardName: "->middleware('touchque:...') / TouchqueRelay::routes / RelayHandler",
+    guardName: "->middleware('touchque:...') / Guard::run / TouchqueRelay::routes / RelayHandler",
     // Laravel usage often references the middleware only by its string
     // alias ('touchque:SEND_MONEY') in the route file — the actual `use
     // Touchque\...` import/registration lives in bootstrap/app.php or a
     // service provider, not necessarily in the same file. Treat the alias
     // (and the relay's TouchqueRelay::routes() call in routes/web.php)
     // itself as evidence of SDK usage too, not just a literal `use` line.
-    import: /use\s+Touch[Qq]ue\\|Touch[Qq]ue\\\\Touch[Qq]ue|->middleware\s*\(\s*['"]touchque:|Touch[Qq]ueMiddleware|Touch[Qq]ueRelay::routes\s*\(/,
-    stepUpGuard: /->middleware\s*\(\s*['"]touchque:|Touch[Qq]ueMiddleware|Touch[Qq]ueRelay::routes\s*\(|new\s+\\?(?:Touch[Qq]ue\\Laravel\\)?Touch[Qq]ueRelay\s*\(|new\s+\\?(?:Touch[Qq]ue\\Relay\\)?RelayHandler\s*\(/,
+    import: /use\s+Touch[Qq]ue\\|\\?Touch[Qq]ue\\Guard::|Touch[Qq]ue\\\\Touch[Qq]ue|->middleware\s*\(\s*['"]touchque:|Touch[Qq]ueMiddleware|Touch[Qq]ueRelay::routes\s*\(/,
+    // Guard::run: the guard inside a handler, after the route's own checks (SDK 5.2+: Guard::run(null, ...)).
+    stepUpGuard: /->middleware\s*\(\s*['"]touchque:|Touch[Qq]ueMiddleware|Touch[Qq]ueRelay::routes\s*\(|new\s+\\?(?:Touch[Qq]ue\\Laravel\\)?Touch[Qq]ueRelay\s*\(|new\s+\\?(?:Touch[Qq]ue\\Relay\\)?RelayHandler\s*\(|\bGuard::run\s*\(/,
     legacyGuard: null,
     syncVerify: /->login->verify\s*\(/,
     oldActionTypes: { re: /->actions\s*->\s*define\s*\(/, now: "$tq->actionTypes->define(...)" },
-    hardcodedSecret: /new\s+Config\s*\(\s*['"]tq_[a-zA-Z0-9]{6,}['"]\s*,\s*['"][a-zA-Z0-9]{10,}['"]/,
-    envVar: /getenv\s*\(|\$_ENV\[|new\s+\\?(?:Touch[Qq]ue\\)?Touch[Qq]ue\s*\(\s*\)|->middleware\s*\(\s*['"]touchque:/,
+    hardcodedSecret: /new\s+Config\s*\(\s*['"]tq_[A-Za-z0-9_-]{6,}['"]\s*,\s*['"][A-Za-z0-9_-]{10,}['"]/,
+    envVar: /getenv\s*\(|\$_ENV\[|new\s+\\?(?:Touch[Qq]ue\\)?Touch[Qq]ue\s*\(\s*\)|->middleware\s*\(\s*['"]touchque:|\bGuard::run\s*\(\s*null\b|\bGuard::defaultClient\s*\(/,
     errorHandling: /try\s*{|catch\s*\(/,
     offlineChallenge: /->offline\s*->\s*challenge\s*\(/,
     offlineLinked: /\$requestId\b|\brequestId\b|\brequest_id\b/,
@@ -205,15 +584,17 @@ const VALIDATION_PATTERNS = {
     },
   },
   go: {
-    guardName: "touchque.Require / touchque.NewRelayHandler",
+    guardName: "touchque.Require / touchque.RunGuard / touchque.NewRelayHandler",
     import: /["']github\.com\/Touchque\/touchque-go(?:\/v\d+)?\/touchque["']/,
-    stepUpGuard: /touchque\.Require\s*\(|touchque\.NewRelayHandler\s*\(/,
+    // RunGuard: the guard inside a handler, after the route's own checks (SDK 5.2+: RunGuard(ctx, nil, in)).
+    stepUpGuard: /touchque\.Require\s*\(|touchque\.NewRelayHandler\s*\(|touchque\.RunGuard\s*\(/,
     legacyGuard: null,
     syncVerify: /\.Login\.Verify\s*\(/,
     oldActionTypes: { re: /\.Actions\s*\.\s*Define\s*\(/, now: "client.ActionTypes.Define(...)" },
-    hardcodedSecret: /APIKey:\s*"tq_[a-zA-Z0-9]{6,}"|APISecret:\s*"[a-zA-Z0-9]{10,}"/,
+    hardcodedSecret: /APIKey:\s*"tq_[A-Za-z0-9_-]{6,}"|APISecret:\s*"[A-Za-z0-9_-]{10,}"/,
     // touchque.New() with no key reads TQ_API_KEY / TQ_API_SECRET itself.
-    envVar: /os\.Getenv\s*\(|touchque\.New\s*\(\s*\)|touchque\.NewFromEnv\s*\(/,
+    // A nil client (Require(nil, ...), RunGuard(ctx, nil, ...)) is the default client, built from the environment.
+    envVar: /os\.Getenv\s*\(|touchque\.New\s*\(\s*\)|touchque\.NewFromEnv\s*\(|touchque\.Require\s*\(\s*nil\b|touchque\.RunGuard\s*\([^;\n]{0,300}?,\s*nil\s*,/,
     errorHandling: /if\s+err\s*!=\s*nil/,
     offlineChallenge: /\.Offline\s*\.\s*Challenge\s*\(/,
     offlineLinked: /\bRequestID\b/,
@@ -225,15 +606,17 @@ const VALIDATION_PATTERNS = {
     },
   },
   dotnet: {
-    guardName: ".RequireTouchque(\"ACTION\") / [RequireTouchque(\"ACTION\")] / MapTouchqueRelay",
+    guardName: ".RequireTouchque(\"ACTION\") / [RequireTouchque(\"ACTION\")] / Guard.RunAsync / MapTouchqueRelay",
     import: /using\s+Touch[Qq]ue(?:\.AspNetCore|\.Relay)?\s*;|\bAddTouch[Qq]ue\s*\(/,
-    stepUpGuard: /\.RequireTouch[Qq]ue\s*\(|\[RequireTouch[Qq]ue\s*\(|\bMapTouch[Qq]ueRelay\s*\(|\bnew\s+RelayHandler\s*</,
+    // Guard.RunAsync: the guard inside a handler, after the route's own checks.
+    stepUpGuard: /\.RequireTouch[Qq]ue\s*\(|\[RequireTouch[Qq]ue\s*\(|\bMapTouch[Qq]ueRelay\s*\(|\bnew\s+RelayHandler\s*<|\bGuard\.RunAsync\s*\(/,
     legacyGuard: null,
     syncVerify: /\.Login\.VerifyAsync\s*\(/,
     oldActionTypes: { re: /\.Actions\s*\.\s*DefineAsync\s*\(/, now: "tq.ActionTypes.DefineAsync(...)" },
-    hardcodedSecret: /ApiKey\s*=\s*"tq_[a-zA-Z0-9]{6,}"|ApiSecret\s*=\s*"[a-zA-Z0-9]{10,}"/,
+    hardcodedSecret: /ApiKey\s*=\s*"tq_[A-Za-z0-9_-]{6,}"|ApiSecret\s*=\s*"[A-Za-z0-9_-]{10,}"/,
     // AddTouchque() and new TouchqueClient() read TQ_API_KEY / TQ_API_SECRET themselves.
-    envVar: /Environment\.GetEnvironmentVariable\s*\(|Configuration\[|\bAddTouch[Qq]ue\s*\(\s*\)|new\s+Touch[Qq]ueClient\s*\(\s*\)/,
+    // The client AddTouchque registers (resolved per request), Guard.RunAsync(null, ...) and Guard.WithoutClient use the environment's keys.
+    envVar: /Environment\.GetEnvironmentVariable\s*\(|Configuration\[|\bAddTouch[Qq]ue\s*\(\s*\)|new\s+Touch[Qq]ueClient\s*\(\s*\)|GetRequiredService\s*<\s*Touch[Qq]ueClient\s*>|\bGuard\.RunAsync\s*\(\s*null\b|\bGuard\.WithoutClient\s*\(/,
     errorHandling: /try\s*{|catch\s*\(/,
     offlineChallenge: /\.Offline\s*\.\s*ChallengeAsync\s*\(/,
     offlineLinked: /\bRequestId\b/,
@@ -251,9 +634,9 @@ const VALIDATION_PATTERNS = {
     legacyGuard: null,
     syncVerify: /\.login\.verify\s*\(/,
     oldActionTypes: { re: /\.actions\s*\.\s*define\s*\(/, now: "tq.action_types.define(...)" },
-    hardcodedSecret: /api_key:\s*['"]tq_[a-zA-Z0-9]{6,}['"]|api_secret:\s*['"][a-zA-Z0-9]{10,}['"]/,
+    hardcodedSecret: /api_key:\s*['"]tq_[A-Za-z0-9_-]{6,}['"]|api_secret:\s*['"][A-Za-z0-9_-]{10,}['"]/,
     // Touchque.client reads config.touchque, credentials.touchque, then the environment.
-    envVar: /ENV\[|ENV\.fetch\s*\(|credentials|Touch[Qq]ue\.client\b|\brequire_touchque\b/,
+    envVar: /ENV\[|ENV\.fetch\s*\(|credentials|Touch[Qq]ue\.client\b|\brequire_touchque\b|(?<!\w)Guard\.run\s*\(\s*nil\b|(?<!\w)Guard\.default_client\b/,
     errorHandling: /\brescue\b/,
     offlineChallenge: /\.offline\s*\.\s*challenge\s*\(/,
     offlineLinked: /\brequest_id\b/,
@@ -271,9 +654,9 @@ const VALIDATION_PATTERNS = {
     legacyGuard: null,
     syncVerify: /\.login\(\)\s*\.\s*verify\s*\(/,
     oldActionTypes: { re: /\.actions\(\)\s*\.\s*define\s*\(/, now: "tq.actionTypes().define(...)" },
-    hardcodedSecret: /\.apiKey\s*\(\s*"tq_[a-zA-Z0-9]{6,}"\s*\)|\.apiSecret\s*\(\s*"[a-zA-Z0-9]{10,}"\s*\)|touchque\.api-secret\s*=\s*[a-zA-Z0-9]{10,}/,
+    hardcodedSecret: /\.apiKey\s*\(\s*"tq_[A-Za-z0-9_-]{6,}"\s*\)|\.apiSecret\s*\(\s*"[A-Za-z0-9_-]{10,}"\s*\)|touchque\.api-secret\s*=\s*[A-Za-z0-9_-]{10,}/,
     // The starter's bean and new TouchqueClient() read touchque.* / TQ_API_KEY / TQ_API_SECRET themselves.
-    envVar: /System\.getenv\s*\(|\$\{TQ_|@Value\s*\(|new\s+Touch[Qq]ueClient\s*\(\s*\)|@RequireTouch[Qq]ue\s*\(|\bTouch[Qq]ueClient\s+\w+\s*[,)]/,
+    envVar: /System\.getenv\s*\(|\$\{TQ_|@Value\s*\(|new\s+Touch[Qq]ueClient\s*\(\s*\)|@RequireTouch[Qq]ue\s*\(|\bTouch[Qq]ueClient\s+\w+\s*[,)]|ObjectProvider\s*<\s*Touch[Qq]ueClient\s*>|\bGuard\.run\s*\(\s*null\b|\bGuard\.withoutClient\s*\(/,
     errorHandling: /try\s*{|catch\s*\(|@ExceptionHandler/,
     offlineChallenge: /\.offline\(\)\s*\.\s*challenge\s*\(/,
     offlineLinked: /\brequestId\b/,
@@ -758,13 +1141,18 @@ async function callTool(request) {
       const hasImport = patterns.import.test(code);
       checks.push({ id: "import", label: `${LANGUAGES[language].package} SDK is imported`, pass: hasImport });
 
-      const hasStepUpGuard = patterns.stepUpGuard.test(code);
+      // The guard inside the handler counts only when each call's result is used (see ignoredGuardCalls).
+      const handlerGuard = HANDLER_GUARD[language];
+      const handlerResultIgnored = Boolean(handlerGuard) && ignoredGuardCalls(code, language, handlerGuard).length > 0;
+      const hasStepUpGuard = patterns.stepUpGuard.test(code) && !handlerResultIgnored;
       const hasLegacyGuard = patterns.legacyGuard && patterns.legacyGuard.test(code);
       checks.push({
         id: "protection",
-        label: hasLegacyGuard && !hasStepUpGuard
-          ? `Route protection applied (found an OLD middleware pattern — migrate to ${patterns.guardName})`
-          : `Route protection applied (${patterns.guardName})`,
+        label: handlerResultIgnored
+          ? `Route protection applied (${patterns.guardName}): the guard inside the handler is called but its result is not used, so the action runs without an approval; act only once it is approved, otherwise send its answer`
+          : hasLegacyGuard && !hasStepUpGuard
+            ? `Route protection applied (found an OLD middleware pattern — migrate to ${patterns.guardName})`
+            : `Route protection applied (${patterns.guardName})`,
         pass: hasStepUpGuard,
       });
 
@@ -775,10 +1163,18 @@ async function callTool(request) {
         pass: !hasSynchronousVerify,
       });
 
-      const hasHardcodedSecret = patterns.hardcodedSecret.test(code);
+      // A value that is plainly a placeholder or a test key ("tq_test", "test-secret", "tq_auth_your_key",
+      // REPLACE_ME) does not count: the SDK docs and test recipes use them. Judged on each matched value only.
+      const PLACEHOLDER = /test|example|your|dummy|fake|placeholder|xxx|replace_?me|change_?me|<[^>]*>|\.\.\./i;
+      const secretRe = new RegExp(patterns.hardcodedSecret.source, `${patterns.hardcodedSecret.flags.replace("g", "")}g`);
+      // A quoted Touchque key wherever it is written (a constant, a dict, a default client), in every language:
+      // the key prefixes (tq_auth_, tq_svc_, tq_rad_ ...) and a long tail with a digit. Not any tq_ name (a cookie, a metric).
+      const ANY_KEY = /['"`]tq_(?:auth|svc|rad|live|prod|sk|key)_(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{12,}['"`]/g;
+      const hasHardcodedSecret = [...code.matchAll(secretRe), ...code.matchAll(ANY_KEY)].some((m) => !PLACEHOLDER.test(m[0]));
       checks.push({ id: "no_hardcoded_secret", label: "No hardcoded API key/secret in source", pass: !hasHardcodedSecret });
 
-      const hasEnvVar = patterns.envVar.test(code);
+      // A key written in the code is not one read from the environment, whatever else the code does.
+      const hasEnvVar = patterns.envVar.test(code) && !hasHardcodedSecret;
       checks.push({ id: "env_vars", label: "Environment variables used for secrets", pass: hasEnvVar });
 
       const hasErrorHandling = patterns.errorHandling.test(code) || hasStepUpGuard;
@@ -786,9 +1182,18 @@ async function callTool(request) {
         id: "error_handling",
         label: hasStepUpGuard
           ? `Error handling (${patterns.guardName}'s own 202/403/408/423/429 responses cover the step-up flow)`
-          : "Error handling present",
+          : "Error handling present (a catch must not let the protected action run when Touchque fails)",
         pass: hasErrorHandling,
       });
+
+      const failOpen = failOpenCatches(code, language);
+      if (failOpen.length) {
+        checks.push({
+          id: "no_fail_open",
+          label: `A Touchque failure must not let the protected action run: a catch around the Touchque call lets the request through (${failOpen.map((x) => `"${x}"`).join("; ")}). Answer an error instead (the SDK's guard already answers 500/503 without throwing)`,
+          pass: false,
+        });
+      }
 
       if (language === "go") {
         const missingUser = goOptionsMissingUser(code);
@@ -860,7 +1265,7 @@ async function callTool(request) {
       return {
         content: [{
           type: "text",
-          text: `Touchque Integration Validation Report\nLanguage: ${LANGUAGES[language].label}\nFramework: ${framework}\nScore: ${score}% (${passed}/${total} checks passed)\n\n${report}${score < 100 ? "\n\n⚠️ Fix the failing checks before deploying to production." : "\n\n✅ All checks passed. Integration looks correct."}${advisoryText}`
+          text: `Touchque Integration Validation Report\nLanguage: ${LANGUAGES[language].label}\nFramework: ${framework}\nScore: ${score}% (${passed}/${total} checks passed)\n\n${report}${score < 100 ? "\n\n⚠️ Fix the failing checks before deploying to production." : "\n\n✅ No static problems found."}${advisoryText}`
         }]
       };
     }

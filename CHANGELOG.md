@@ -2,6 +2,42 @@
 
 
 
+## 4.8.3 (2026-12-05)
+
+Fixes from the 2026-12-05 quality review of the live MCP (three sample integrations, docs search questions), each
+checked again by four rounds of independent review.
+
+- check_integration's static checklist passes the code the MCP itself prescribes: the guard inside the handler with
+  the default client, in all seven SDKs (Node runGuard(null), Python run_guard, Go RunGuard(ctx, nil, ...), PHP
+  Guard::run(null, ...), Ruby Guard.run(nil, ...), Java ObjectProvider + withoutClient, .NET GetRequiredService +
+  WithoutClient). The three review integrations (Express, Flask, Go) and every SDK README's "Guard inside your
+  handler" example score 100%; before, Go scored 57% and Express failed the environment check.
+- New: a catch around a Touchque approval call (a guard, login request / verify / status, start / complete / check)
+  that lets the request through fails the checklist (next(), $next($request), next(context), next.ServeHTTP,
+  get_response, call_next, the decorated view, chain.doFilter, proceed(), a 200 answer, approved = true, pass, return
+  true in an approval predicate ...). Comments and strings are not read, and a best-effort try inside the handler is
+  not the handler; next(err), an error answer or a re-throw are fine.
+- New: a guard inside the handler whose result is dropped fails route protection. A result that is returned, tested,
+  destructured, chained, passed on, or read later in the same function before a new assignment (also on the same
+  line, after a type annotation, in a walrus or parenthesized assignment, on a continued line, or as the value of an
+  assigned Ruby/Kotlin block, case arm or method body) is used. None of the 248 code blocks in the seven SDK READMEs
+  scores lower than before.
+- Hardcoded secrets: values with "_" or "-" are found, and a quoted key with a Touchque key prefix (tq_auth_,
+  tq_svc_, tq_rad_ ...) anywhere in the code; test placeholders (tq_test..., your_api_secret, REPLACE_ME) and other
+  tq_ names (a cookie, a metric) pass. A hardcoded key also fails the environment check.
+- The request-header warning knows the guard inside the handler in every SDK and the SDKs' own header names; any
+  other header read near the guard (X-Touchque-User included) still warns, now also for PHP, Java and .NET reads.
+- Phone approval answers show "Guard inside your handler" before the Quick start in all seven languages, with a note
+  that the Quick start adapter is only for a route with no checks of its own (rule 4). The /add-phone-approval prompt
+  says the same.
+- Docs search: a question about requiring phone approval for a payment (Turkish "ödeme onayı" or English) reaches the
+  FAQ on protecting payments, requireTouchque and action types instead of billing; a redirect URI or callback URL in
+  a question about Touchque Login or a customer app reaches Login setup → Apps; adding Device risk to an iOS or
+  Android app reaches that platform's Device Risk SDK README (Before you start, Install, Use) and the phone apps
+  settings. Billing questions, a payment the person made, what an approval costs, a social provider's or employee SSO
+  app's redirect URI, a webhook's or an approval result's callback URL, web Device risk, Device risk results and
+  reading them on the server answer as before (56 control questions checked against the live docs).
+
 ## 4.8.2 (2026-12-05)
 
 Follows the 2026.12.04.2 release (LOGIN built in, service keys, per-organization rate limits).

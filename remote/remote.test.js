@@ -1194,3 +1194,65 @@ test("check_integration header warning: X-Touchque-User and other request header
   ];
   for (const [lang, code] of quiet) assert.doesNotMatch(await check(lang, code), /reads a request header near the guard/, `${lang}: ${code}`);
 });
+
+// A redirect URI decides where an app's sign-in codes go. The confirm token the model holds only means "the person
+// was asked"; the change itself waits for the person's phone, as an API key does, and the dashboard backend makes it
+// only once the phone approves.
+function loginWorkspace() {
+  const { WorkspaceError } = require("./workspace");
+  const calls = [];
+  let answer;
+  const ctx = { user: { email: "a@b.c" }, organization: { id: "o1", name: "Acme", role: "admin" }, organizations: [{ id: "o1", name: "Acme", role: "admin" }], features: ["ciam"], platformOff: [] };
+  const app = { clientId: "abc", name: "Shop", redirectUris: ["https://shop.example/cb"] };
+  return {
+    calls, canWrite: true, claims: { gid: `g-${Math.random()}` }, context: async () => ctx,
+    approve: () => answer.resolve({ ...app, redirectUris: [...app.redirectUris, "https://new.example/cb"] }),
+    reject: () => answer.reject(new WorkspaceError(403, "step_up_rejected", "Rejected on the phone")),
+    tryDash: async (p) => ({ data: p === "/v1/step-up/pending" && answer ? { pending: { challengeCode: "42", actionType: "WEAKEN_SECURITY" } } : null }),
+    dash: async (method, p, body) => {
+      calls.push([method, p, body]);
+      if (method === "GET") return app;
+      return new Promise((resolve, reject) => { answer = { resolve, reject }; });
+    },
+  };
+}
+
+test("adding a redirect URI waits for the person's phone, as an API key does; the confirm token alone changes nothing", async () => {
+  const ws = loginWorkspace();
+  const cfg = loadConfig({});
+  const args = { clientId: "abc", redirectUri: "https://new.example/cb" };
+  const ask = (await callTool("touchque_add_redirect_uri", args, ws, {}, cfg)).content[0].text;
+  assert.match(ask, /Touchque asks a@b\.c's phone/);
+  assert.match(ask, /confirmToken: "/);
+  assert.deepEqual(ws.calls.map(([m]) => m), ["GET"], "nothing changed before the person was asked");
+  const token = /confirmToken: "([^"]+)"/.exec(ask)[1];
+
+  const waiting = (await callTool("touchque_add_redirect_uri", { ...args, confirm: true, confirmToken: token }, ws, {}, cfg)).content[0].text;
+  assert.match(waiting, /waiting for the phone/);
+  assert.match(waiting, /pick 42/);
+  assert.doesNotMatch(waiting, /: done/);
+  assert.deepEqual(ws.calls[ws.calls.length - 1], ["PATCH", "/v1/identity/clients/abc", { redirectUris: ["https://shop.example/cb", "https://new.example/cb"] }]);
+  const id = /touchque_wait with id (\S+)/.exec(waiting)[1];
+
+  ws.approve();
+  assert.match((await callTool("touchque_wait", { id }, ws, {}, cfg)).content[0].text, /Add redirect URI https:\/\/new\.example\/cb .*: done/);
+});
+
+test("a redirect URI the phone refuses is not added", async () => {
+  const ws = loginWorkspace();
+  const cfg = loadConfig({});
+  const args = { clientId: "abc", redirectUri: "https://evil.example/cb" };
+  const token = /confirmToken: "([^"]+)"/.exec((await callTool("touchque_add_redirect_uri", args, ws, {}, cfg)).content[0].text)[1];
+  const waiting = (await callTool("touchque_add_redirect_uri", { ...args, confirm: true, confirmToken: token }, ws, {}, cfg)).content[0].text;
+  const id = /touchque_wait with id (\S+)/.exec(waiting)[1];
+  ws.reject();
+  const r = await callTool("touchque_wait", { id }, ws, {}, cfg);
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /not done[\s\S]*The phone said no/);
+});
+
+test("the redirect URI tool and the instructions say the phone is asked", () => {
+  const { ROUTING } = require("./server");
+  assert.match(TOOLS.find((t) => t.name === "touchque_add_redirect_uri").description, /asks the person's phone and the result gives the number shown there/);
+  assert.match(ROUTING, /An API key or a redirect URI also asks their phone/);
+});

@@ -167,7 +167,7 @@ const TOOLS = [
   },
   {
     name: "touchque_add_redirect_uri",
-    description: "Adds a redirect URI to a Touchque Login app (needs touchque:write and Touchque Login ON). Without confirm it changes nothing and returns a confirmToken; with confirm: true and that token, Touchque asks the person's phone and then adds the URI.",
+    description: "Adds a redirect URI to a Touchque Login app (owners and admins; needs touchque:write and Touchque Login ON). Without confirm it changes nothing and returns a confirmToken; with confirm: true and that token, Touchque asks the person's phone and the result gives the number shown there. The URI is added only once the phone approves.",
     inputSchema: { type: "object", properties: { clientId: STR, redirectUri: STR, ...CONFIRM }, required: ["clientId", "redirectUri"] },
     annotations: { readOnlyHint: false, destructiveHint: false, title: "Add redirect URI" },
   },
@@ -416,7 +416,7 @@ Which tool:
 - Writing an integration: touchque_generate_integration, then touchque_check_integration.
 - A refused sign-in with a case code: touchque_explain_case.
 - How often each action type or category was triggered, approved or refused, per day: touchque_action_type_stats.
-- Changes (action type, API key, redirect URI, test approval): only when asked; without confirm first, then confirm: true.
+- Changes (action type, API key, redirect URI, test approval): only when asked; without confirm first, then confirm: true. An API key or a redirect URI then waits for the person's phone: give them the number, then touchque_wait.
 Not in this server: prices, plans and billing (ask Touchque on support.touchque.com), usage numbers and logs (dashboard → Usage; Reports → System log), changing the webhook (dashboard → 2FA API → Webhooks).`;
 
 const changes = new Map(); // id → { gid, promise, label, startedAt }
@@ -979,7 +979,7 @@ async function call(name, args, ws, core, config) {
     const current = app.redirectUris || [];
     if (current.includes(uri.toString()) || current.includes(String(args.redirectUri))) return text(`${args.redirectUri} is already a redirect URI of ${app.name}.`);
     const label = `Add redirect URI ${args.redirectUri} to the Touchque Login app ${app.name} in ${ctx.organization.name}`;
-    if (!confirmed(ws, name, args)) return askFirst(ws, name, args, `${label}. After it, Touchque Login may send this app's sign-ins (with their codes) to that address: only add an address the person controls.`);
+    if (!confirmed(ws, name, args)) return askFirst(ws, name, args, `${label}. Owners and admins only; Touchque asks ${clean(ctx.user.email)}'s phone, as the dashboard does. After it, Touchque Login may send this app's sign-ins (with their codes) to that address: only add an address the person controls.`);
     const r = await startChange(ws, label, "PATCH", `/v1/identity/clients/${encodeURIComponent(args.clientId)}`, { redirectUris: [...current, String(args.redirectUri)] });
     return r.done ? changeResult(label, r.done, ws) : text(waitingText(label, r));
   }

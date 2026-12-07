@@ -1,6 +1,6 @@
 # Touchque's remote MCP server (https://api.touchque.com/mcp), multi-server contract
 # 2026-12-03. One copy only: see DEPLOY-CONTAINERS.md.
-FROM node:20.20.2-bookworm-slim
+FROM node:24.23.0-bookworm-slim
 
 ENV NODE_ENV=production
 WORKDIR /app

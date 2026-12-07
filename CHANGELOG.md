@@ -2,6 +2,15 @@
 
 
 
+## 4.8.4 (2026-12-07)
+
+- touchque_add_redirect_uri waits for the person's phone, as touchque_create_api_key does. A redirect URI decides
+  where a Touchque Login app's sign-in codes go, and the confirm token is held by the AI model itself, so it only
+  shows the person was meant to be asked. The dashboard backend now asks the admin's phone before it adds a new
+  redirect URI; the tool reports the number on the phone and hands the wait to touchque_wait. Nothing is reported
+  done before the approval, and a refused approval adds nothing. The tool's confirmation text, its description and
+  the server instructions say the phone is asked.
+
 ## 4.8.3 (2026-12-05)
 
 Fixes from the 2026-12-05 quality review of the live MCP (three sample integrations, docs search questions), each

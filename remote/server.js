@@ -32,6 +32,15 @@ const { createVerifier, challenge } = require("./auth");
 const { createWorkspace } = require("./workspace");
 const tools = require("./tools");
 const prompts = require("./prompts");
+const errorTracker = require("../utils/errorTracker");
+
+// Error tracking (utils/errorTracker.js): Touchque's own product, so every
+// event is in the TQ space; the actor is the signed-in member.
+errorTracker.configure({
+  service: "mcp",
+  resolveSpace: () => "TQ",
+  resolveActor: (req) => (req.mcpClaims ? { type: "member", userId: req.mcpClaims.sub || null, orgId: req.mcpClaims.org_id || null } : { type: "anonymous" }),
+});
 
 // What every answer should follow. The member's own facts are added below it
 // at initialize (instructionsFor), so a question about them needs no tool.
@@ -90,6 +99,7 @@ function createApp(config = loadConfig(), { verify = null } = {}) {
   verify = verify || createVerifier(config);
   const state = { draining: false, inFlight: 0 };
   const app = express();
+  const mcpPath = new URL(config.resource).pathname;
   app.locals.state = state;
   app.locals.verify = verify;
   app.disable("x-powered-by");
@@ -123,12 +133,19 @@ function createApp(config = loadConfig(), { verify = null } = {}) {
     next();
   });
 
+  // The request id (a valid X-Request-Id or a new one, echoed back) and the
+  // error tracking context, after the MCP body is read; any 5xx JSON answer
+  // other than a JSON-RPC one (sent below with its code in error.data) gets a caseCode.
+  app.use(mcpPath, express.json({ limit: "2mb" }));
+  app.use(errorTracker.requestId());
+  app.use(errorTracker.answer500());
+
   // Browser-based MCP clients (an inspector) call with a bearer token, never cookies.
   app.use((req, res, next) => {
     res.set("Access-Control-Allow-Origin", "*");
     res.set("Access-Control-Allow-Headers", "authorization, content-type, mcp-session-id, mcp-protocol-version, last-event-id, dpop");
     res.set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-    res.set("Access-Control-Expose-Headers", "mcp-session-id, www-authenticate");
+    res.set("Access-Control-Expose-Headers", "mcp-session-id, www-authenticate, x-request-id");
     if (req.method === "OPTIONS") return res.sendStatus(204);
     return next();
   });
@@ -146,7 +163,6 @@ function createApp(config = loadConfig(), { verify = null } = {}) {
       dpop_signing_alg_values_supported: ["ES256", "EdDSA"],
     });
   };
-  const mcpPath = new URL(config.resource).pathname;
   app.get(`/.well-known/oauth-protected-resource${mcpPath}`, prm);
   app.get("/.well-known/oauth-protected-resource", prm);
 
@@ -163,6 +179,7 @@ function createApp(config = loadConfig(), { verify = null } = {}) {
     } catch (err) {
       return unauthorized(res, err);
     }
+    req.mcpClaims = auth.claims;
     const isInit = (m) => m && m.method === "initialize";
     const initializing = Array.isArray(req.body) ? req.body.some(isInit) : isInit(req.body);
     const instructions = initializing ? await instructionsFor(createWorkspace(config, auth)) : ROUTING;
@@ -176,8 +193,12 @@ function createApp(config = loadConfig(), { verify = null } = {}) {
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
     } catch (err) {
-      console.error("MCP request failed:", err.message);
-      if (!res.headersSent) res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: "Internal error" }, id: null });
+      const caseCode = errorTracker.capture(err, req, { status: 500 });
+      console.error(`MCP request failed (${caseCode}):`, err.message);
+      // JSON-RPC allows no extra members at the top: the code goes in error.data.
+      if (!res.headersSent) {
+        res.status(500).type("application/json").send(JSON.stringify({ jsonrpc: "2.0", error: { code: -32603, message: "Internal error", data: { caseCode, requestId: req.id } }, id: null }));
+      }
     }
   });
 
@@ -205,6 +226,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * replay cache close and the process exits 0. A second signal exits 1.
  */
 function serve(config = loadConfig(), { exit = (code) => process.exit(code), on = (signal, fn) => process.on(signal, fn), log = console, pollMs = 100, onListening = () => {} } = {}) {
+  errorTracker.installProcessHooks();
+  errorTracker.wrapFetch();
   const app = createApp(config);
   const { state, verify } = app.locals;
   const server = app.listen(config.port, config.host, () => {

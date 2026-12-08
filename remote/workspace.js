@@ -8,6 +8,13 @@
 // The SSO checks the membership, the role and the features again each time.
 
 const { internalHeaders } = require("./config");
+const errorTracker = require("../utils/errorTracker");
+
+// The current MCP request's id on the dashboard call it makes, so both sides' error events line up.
+function requestIdHeader() {
+  const req = errorTracker.currentRequest();
+  return req && req.id ? { "x-request-id": req.id } : {};
+}
 
 class WorkspaceError extends Error {
   constructor(status, code, message, body) {
@@ -78,6 +85,7 @@ function createWorkspace(config, auth) {
         authorization: `Bearer ${ctx.dashboard_token}`,
         "user-agent": "touchque-mcp-remote",
         ...internalHeaders(config),
+        ...requestIdHeader(),
         ...(body !== undefined && { "content-type": "application/json" }),
       },
       ...(body !== undefined && { body: JSON.stringify(body) }),

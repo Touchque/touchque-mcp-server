@@ -15,6 +15,7 @@ const path = require("path");
 const { SDKS, FRONTEND, DEVICE_RISK, MOBILE, MOBILE_PLATFORMS, MATERIAL_BUDGET, languageFromFiles, sectionsFor, sections: readmeSections, readme } = require("./sdks");
 const docs = require("./docsSearch");
 const { WorkspaceError } = require("./workspace");
+const errorTracker = require("../utils/errorTracker");
 
 const CATALOG = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "bundled", "features.json"), "utf8"));
 const BUNDLED = path.join(__dirname, "..", "bundled");
@@ -131,9 +132,9 @@ const TOOLS = [
   },
   {
     name: "touchque_explain_case",
-    description: "Explains a Touchque case code (like K7P-2QX) from a refused sign-in or approval: what was decided and why.",
+    description: "Explains a Touchque code: a case code (like K7P-2QX) from a refused sign-in or approval, or an error code (like TQ-7K2P-9QXM or OR-7K2P-9QXM): what happened and why.",
     inputSchema: { type: "object", properties: { code: STR }, required: ["code"] },
-    annotations: { readOnlyHint: true, title: "Explain a case code" },
+    annotations: { readOnlyHint: true, title: "Explain a case or error code" },
   },
   {
     name: "touchque_define_action_type",
@@ -459,9 +460,10 @@ function describeError(err) {
       org_not_approved: "The organization has not approved this AI tool yet: an owner or admin can.",
       forbidden: "The person's role may not do this (owners and admins can).",
     };
-    return `Touchque answered ${err.status} ${err.code}: ${err.message}${hints[err.code] ? `\n${hints[err.code]}` : ""}`;
+    const ref = err.body && typeof err.body.caseCode === "string" ? `\nReference: ${err.body.caseCode}` : "";
+    return `Touchque answered ${err.status} ${err.code}: ${err.message}${hints[err.code] ? `\n${hints[err.code]}` : ""}${ref}`;
   }
-  return `Error: ${err.message}`;
+  return `Error: ${err.message}${err.caseCode ? `\nReference: ${err.caseCode}` : ""}`;
 }
 
 // Names the code uses for action types, in every SDK's style (4.x and 5.0 spelling).
@@ -896,8 +898,10 @@ async function call(name, args, ws, core, config) {
   if (name === "touchque_check_integration") return text(await checkIntegration(ws, args, core));
 
   if (name === "touchque_explain_case") {
+    const event = errorTracker.parseCode(String(args.code || ""));
+    if (event) return text(json(await ws.dash("GET", `/v1/errors/${errorTracker.formatCode(event)}`)));
     const c = String(args.code || "").trim().toUpperCase();
-    if (!/^[A-Z0-9]{3}-?[A-Z0-9]{3}$/.test(c)) return fail("A case code looks like K7P-2QX");
+    if (!/^[A-Z0-9]{3}-?[A-Z0-9]{3}$/.test(c)) return fail("A case code looks like K7P-2QX; an error code like TQ-7K2P-9QXM");
     const code = c.includes("-") ? c : `${c.slice(0, 3)}-${c.slice(3)}`;
     return text(json(await ws.dash("GET", `/v1/cases/${encodeURIComponent(code)}`)));
   }
@@ -991,6 +995,10 @@ async function callTool(name, args, ws, core, config) {
   try {
     return await call(name, args || {}, ws, core, config);
   } catch (err) {
+    // A failure of this server itself (not a refusal from Touchque) is an error event with its own code.
+    if (!(err instanceof WorkspaceError) && err && typeof err === "object") {
+      try { err.caseCode = errorTracker.capture(err, null, { data: { tool: name } }); } catch { /* never throws */ }
+    }
     return fail(describeError(err));
   }
 }

@@ -568,6 +568,8 @@ function installProcessHooks() {
   const onFatal = (kind) => (reason) => {
     try {
       const err = reason instanceof Error ? reason : new Error(String(reason));
+      // The process's own handlers log it next: that is not a second event.
+      if (!err.__tqNoted) Object.defineProperty(err, '__tqNoted', { value: true });
       const code = capture(err, null, { severity: 'fatal', kind: 'crash', data: { kind } });
       const last = queue.length ? queue[queue.length - 1].event : null;
       if (last) process.stdout.write(`${JSON.stringify({ tq_error_event: last })}\n`);

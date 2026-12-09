@@ -98,7 +98,7 @@ The older instructions are still there too: `integrate_touchque`,
 | `touchque_pick_sdk` | The SDK for the project: published or not, version, install, import line, requirements |
 | `touchque_generate_integration` | The SDK's own README sections for a feature and language, this workspace's values, what is missing first. Refuses a feature that is OFF |
 | `touchque_check_integration` | Checks code against the live workspace and the SDK's static checklist |
-| `touchque_explain_case` | Explains a "Why?" case code (K7P-2QX) or an error code (TQ-7K2P-9QXM, OR-7K2P-9QXM) |
+| `touchque_explain_case` | Explains a "Why?" case code (K7P-2QX) or an error code (7K2-P9Q-XMA; older TQ- and OR- codes still work) |
 | `touchque_action_type_stats` | How often each action type or category was asked, approved, rejected, expired or blocked, per day, by outcome, method, phone platform or country (read-only) |
 | `touchque_define_action_type`, `touchque_create_api_key`, `touchque_add_redirect_uri`, `touchque_send_test_approval`, `touchque_wait` | Changes and the test approval, with your yes and your phone (`touchque:write`) |
 | `get_touchque_docs`, `get_sdk_types` | An SDK README's contents or one section; the type names or one declaration |

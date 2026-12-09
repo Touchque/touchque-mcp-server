@@ -1,9 +1,12 @@
 'use strict';
 // utils/errorTracker.js: Touchque's own error tracking, the client side.
 //
-// Every error gets an event code where it happens (TQ-7K2P-9QXM for Touchque's
-// own products, OR-7K2P-9QXM for a customer organisation's end user reaching
-// Touchque through an API key, Touchque Login or the device risk partner API).
+// Every error gets an event code where it happens: 9 characters, shown
+// 7K2-P9Q-XMA (stored 7K2P9QXMA), the same form for Touchque's own errors and
+// for an organisation's. Whose error it is (Touchque itself or which
+// organisation) and in which product it happened go on the event, not in the
+// code. A code Touchque shows a person for a situation it handled (a sign-in
+// request that cannot be used) is an event of its own too (reference()).
 // The code is made here, so the person sees it at once; the event (the error,
 // the HTTP request around it, who made it, the steps the request took) is
 // masked and sent in batches to the collector (touchque-sso-backend/errors/),
@@ -19,8 +22,19 @@ const os = require('os');
 const { AsyncLocalStorage } = require('async_hooks');
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const CODE_RE = /^(TQ|OR)[A-HJ-NP-Z2-9]{8}$/;
+// A stored event code (7K2P9QXMA) and how it is shown (7K2-P9Q-XMA).
+const CODE_RE = /^[A-HJ-NP-Z2-9]{9}$/;
+const SHOWN_RE = /^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/;
+// The older form, still read: stored TQ7K2P9QXM or OR7K2P9QXM, shown
+// TQ-7K2P-9QXM or OR-7K2P-9QXM, and 7K2P-9QXM for TQ7K2P9QXM.
+const LEGACY_RE = /^(TQ|OR)[A-HJ-NP-Z2-9]{8}$/;
+const LEGACY_SHOWN_RE = /^(TQ|OR)-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
+const LEGACY_BARE_RE = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
+// A support request's reference (1A2B-3C4D) is 8 hex digits, never an event code.
+const HEX_BODY_RE = /^[A-F2-9]{8}$/;
+const CASE_CODE_RE = /^[A-HJ-NP-Z2-9]{3}-?[A-HJ-NP-Z2-9]{3}$/;
 const REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const PRODUCT_RE = /^[a-z0-9][a-z0-9_]{1,39}$/;
 
 const MAX_QUEUE = 500;
 const BATCH = 50;
@@ -35,6 +49,8 @@ const MAX_DEPTH = 6;
 const MAX_ITEMS = 50;
 const MAX_STEPS = 40;
 const PER_FINGERPRINT_PER_MINUTE = 30;
+const SCOPES_PER_FINGERPRINT = 10;
+const ENRICH_MS = 2000;
 const TICKET_TTL_SEC = 12 * 60 * 60;
 
 const als = new AsyncLocalStorage();
@@ -46,7 +62,16 @@ const cfg = {
   url: process.env.ERRORS_URL || null,
   secret: process.env.ERRORS_INGEST_SECRET || null,
   env: process.env.NODE_ENV || 'development',
-  resolveSpace: null,
+  // resolveOwner(req) may say 'touchque' for a request made in an
+  // organisation's name that is Touchque's own (its platform key); an event
+  // that names an organisation or workspace is otherwise that organisation's.
+  // resolveProduct(req), or product, names the product the error happened in
+  // (sso, two_factor_api, touchque_login, device_risk, ...). enrich(events),
+  // awaited before a batch is sent, may add what the request did not know.
+  resolveOwner: null,
+  resolveProduct: null,
+  product: null,
+  enrich: null,
   resolveActor: null,
   routeOf: null,
   log: null,
@@ -60,23 +85,53 @@ function randomChars(n) {
   return out;
 }
 
-/** A fresh stored code: TQ7K2P9QXM. */
-function newCode(space = 'TQ') {
-  return `${space === 'OR' ? 'OR' : 'TQ'}${randomChars(8)}`;
+/** A fresh stored code: 9 characters of the alphabet (7K2P9QXMA). */
+function newCode() {
+  return randomChars(9);
 }
 
-/** TQ7K2P9QXM → TQ-7K2P-9QXM, or null. */
+/**
+ * A stored code as shown: 7K2P9QXMA → 7K2-P9Q-XMA; an older TQ7K2P9QXM →
+ * TQ-7K2P-9QXM, OR7K2P9QXM → OR-7K2P-9QXM, as they were given out; else null.
+ */
 function formatCode(code) {
-  if (typeof code !== 'string' || !CODE_RE.test(code)) return null;
-  return `${code.slice(0, 2)}-${code.slice(2, 6)}-${code.slice(6)}`;
+  if (typeof code !== 'string') return null;
+  if (CODE_RE.test(code)) return `${code.slice(0, 3)}-${code.slice(3, 6)}-${code.slice(6)}`;
+  if (LEGACY_RE.test(code)) return `${code.slice(0, 2)}-${code.slice(2, 6)}-${code.slice(6)}`;
+  return null;
 }
 
-/** " tq-7k2p-9qxm " → TQ7K2P9QXM, or null. */
+/**
+ * What someone typed or pasted → the stored code, or null. Case, spaces and
+ * dashes do not matter: " 7k2 p9q xma ", "7K2P9QXMA" and "7K2-P9Q-XMA" give
+ * 7K2P9QXMA. The older forms still resolve: TQ-7K2P-9QXM (or TQ7K2P9QXM) →
+ * TQ7K2P9QXM, OR-7K2P-9QXM → OR7K2P9QXM (0R read as OR), and 7K2P-9QXM,
+ * written with its dash and not all hex digits (1A2B-3C4D is a support
+ * request's reference), → TQ7K2P9QXM. Use readCode for a value a server or a
+ * program sent, where a word must not pass for a code.
+ */
 function parseCode(input) {
   if (typeof input !== 'string' || input.length > 40) return null;
-  let code = input.toUpperCase().replace(/[\s-]/g, '');
-  if (code.startsWith('0R')) code = `OR${code.slice(2)}`;
-  return CODE_RE.test(code) ? code : null;
+  let text = input.trim().toUpperCase().replace(/[\s-]+/g, '-');
+  if (text.startsWith('0R')) text = `OR${text.slice(2)}`;
+  const code = text.replace(/-/g, '');
+  if (CODE_RE.test(code)) return code;
+  if (code.length === 10) return LEGACY_RE.test(code) ? code : null;
+  if (LEGACY_BARE_RE.test(text) && !HEX_BODY_RE.test(code)) return `TQ${code}`;
+  return null;
+}
+
+/**
+ * A shown code in a field a program filled (an answer's caseCode) → the
+ * stored code, or null. Only the exact shown forms count: 7K2-P9Q-XMA, and
+ * the older TQ-7K2P-9QXM, OR-7K2P-9QXM, TQ7K2P9QXM and OR7K2P9QXM; never a
+ * word ("UNHANDLED" has 9 letters of the alphabet) or a case code (K7P-2QX).
+ */
+function readCode(value) {
+  if (typeof value !== 'string') return null;
+  if (LEGACY_RE.test(value)) return value;
+  if (SHOWN_RE.test(value) || LEGACY_SHOWN_RE.test(value)) return value.replace(/-/g, '');
+  return null;
 }
 
 // ---------------------------------------------------------------- masking
@@ -87,7 +142,7 @@ const SECRET_WORD = /(accountnumber|accountno|cardnumber|password|passwd|passphr
 const SECRET_END = /(code|codes|key|keys|pin|challenge|response|proof|nonce|sid|jwt|verifier|grant|sealed|magic|dpop|cvv|cvc|iban|ssn|tckn|tcno|rawid|sig|pass|pwd|link|ticket|invitation|invite|devicerisk)$/;
 const PLAIN_CODE = /^(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|P\d{4}|[A-Z]{2,3}|[a-z]{2,3}(?:-[A-Z]{2})?|[a-z][a-z0-9]*(?:_[a-z0-9]+)+)$/;
 const CODE_LIKE = /(code|codes|response)$/;
-// Keys whose value is a case or event code stay readable.
+// Keys whose value is a case or event code stay readable (codeValue).
 const CASE_FIELD = /^(casecode|errorcode|code)$/;
 const PHONE_NAME = /(phone|phonenumber|mobile|msisdn|tel|telephone|gsm|cell)$/;
 
@@ -114,10 +169,24 @@ function normName(key) {
   return String(key).toLowerCase().replace(/[-_\s]/g, '');
 }
 
+/**
+ * Whether a casecode / errorcode / code value is a code people read out, kept
+ * readable: an error name (server_error) under any of the three keys, and under
+ * casecode and errorcode also an event code in any form or a case code
+ * (K7P-2QX). Anything else under a key named just "code" stays masked:
+ * one-time, pairing and recovery codes can look like event codes.
+ */
+function codeValue(norm, value) {
+  if (PLAIN_CODE.test(value)) return true;
+  if (norm === 'code') return false;
+  const upper = value.toUpperCase();
+  return Boolean(readCode(upper)) || LEGACY_BARE_RE.test(upper) || CASE_CODE_RE.test(upper);
+}
+
 function secretName(key, value) {
   if (value === null || value === undefined || value === '' || typeof value === 'boolean') return false;
   const norm = normName(key);
-  if (CASE_FIELD.test(norm) && typeof value === 'string' && (parseCode(value) || /^[A-HJ-NP-Z2-9]{3}-?[A-HJ-NP-Z2-9]{3}$/.test(value) || PLAIN_CODE.test(value))) return false;
+  if (CASE_FIELD.test(norm) && typeof value === 'string' && codeValue(norm, value)) return false;
   if (!SECRET_WORD.test(norm) && !SECRET_END.test(norm)) return false;
   if (CODE_LIKE.test(norm) && !SECRET_WORD.test(norm)) {
     if (typeof value === 'number') return !(Number.isInteger(value) && value >= 100 && value <= 599);
@@ -443,22 +512,39 @@ function shrink(event) {
     text = JSON.stringify(event);
     if (text.length <= MAX_EVENT_BYTES) return event;
   }
-  return { v: 1, code: event.code, space: event.space, service: event.service, kind: event.kind, severity: event.severity,
-    occurredAt: event.occurredAt, fingerprint: event.fingerprint, error: { type: event.error.type, message: cut(event.error.message, 500) }, truncated: true };
+  return { v: 1, code: event.code, owner: event.owner, product: event.product, service: event.service, kind: event.kind, severity: event.severity,
+    occurredAt: event.occurredAt, fingerprint: event.fingerprint, error: { type: event.error.type, message: cut(event.error.message, 500) },
+    actor: event.actor, truncated: true };
 }
 
 const recent = new Map();
 // At most PER_FINGERPRINT_PER_MINUTE events of one fingerprint a minute leave
-// this process; the rest still get a code, and the first event of the next
+// this process for each organisation or workspace the event names when it is
+// captured (and as many for events that name none), so one organisation's
+// burst does not drop another's. Past SCOPES_PER_FINGERPRINT organisations of
+// one fingerprint in a minute, the next ones count with the events that name
+// none, so requests naming made-up organisations cannot multiply the
+// allowance. The rest still get a code, and the first event of the next
 // minute says how many were left out.
-function throttled(fingerprint) {
+function throttled(fingerprint, actor) {
   const minute = Math.floor(Date.now() / 60000);
-  let entry = recent.get(fingerprint);
+  let scope = (actor && (actor.orgId || actor.workspaceId)) || '-';
+  if (scope !== '-') {
+    const own = recent.get(`${fingerprint}|${scope}`);
+    if (!own || own.minute !== minute) {
+      const tally = recent.get(`${fingerprint}#`);
+      const count = tally && tally.minute === minute ? tally.count + 1 : 1;
+      recent.set(`${fingerprint}#`, { minute, count });
+      if (count > SCOPES_PER_FINGERPRINT) scope = '-';
+    }
+  }
+  const key = `${fingerprint}|${scope}`;
+  let entry = recent.get(key);
   if (!entry || entry.minute !== minute) {
     const carried = entry ? entry.suppressed : 0;
     if (recent.size >= 5000) recent.clear();
     entry = { minute, count: 1, suppressed: 0 };
-    recent.set(fingerprint, entry);
+    recent.set(key, entry);
     return { drop: false, suppressed: carried };
   }
   entry.count += 1;
@@ -466,10 +552,21 @@ function throttled(fingerprint) {
   return { drop: false, suppressed: 0 };
 }
 
+/** 'touchque' when the caller or resolveOwner says so; the collector decides the rest. */
+function ownerOf(given, r) {
+  const owner = given !== undefined ? given : (r && cfg.resolveOwner ? safe(() => cfg.resolveOwner(r), null) : null);
+  return owner === 'touchque' || owner === 'org' ? owner : undefined;
+}
+
+function productOf(given, r) {
+  const product = given || (r && cfg.resolveProduct ? safe(() => cfg.resolveProduct(r), null) : null) || cfg.product;
+  return typeof product === 'string' && PRODUCT_RE.test(product) ? product : undefined;
+}
+
 /**
- * Records an error and returns its shown code (TQ-7K2P-9QXM). Never throws.
- * extra: { status, errorCode, severity: 'error'|'fatal'|'warning', kind, space,
- *          responseBody, actor, data }
+ * Records an error and returns its shown code (7K2-P9Q-XMA). Never throws.
+ * extra: { status, errorCode, severity: 'error'|'fatal'|'warning', kind, owner,
+ *          product, responseBody, actor, data }
  */
 function capture(err, req, extra = {}) {
   let code = null;
@@ -478,19 +575,20 @@ function capture(err, req, extra = {}) {
     const r = req || (ctx && ctx.req) || null;
     const severity = extra.severity || 'error';
     if (r && r._tqCode && (r._tqSeverity !== 'warning' || severity === 'warning')) return formatCode(r._tqCode);
-    const space = extra.space || (r && cfg.resolveSpace ? safe(() => cfg.resolveSpace(r), 'TQ') : 'TQ');
-    code = newCode(space);
+    code = newCode();
     if (r) { r._tqCode = code; r._tqSeverity = severity; }
     const error = errorPart(err, extra);
     const request = r ? requestPart(r) : undefined;
     const fingerprint = fingerprintOf(cfg.service, error.type, request && request.route, error.stack, error.message);
-    const gate = throttled(fingerprint);
+    const actor = extra.actor || (r && cfg.resolveActor ? safe(() => cfg.resolveActor(r)) : null) || undefined;
+    const gate = throttled(fingerprint, actor);
     if (gate.drop) return formatCode(code);
     const steps = (r && r._tq && r._tq.steps) || (ctx && ctx.steps) || [];
     const event = shrink({
       v: 1,
       code,
-      space: space === 'OR' ? 'OR' : 'TQ',
+      owner: ownerOf(extra.owner, r),
+      product: productOf(extra.product, r),
       service: cfg.service,
       release: cfg.release,
       host: os.hostname(),
@@ -502,7 +600,7 @@ function capture(err, req, extra = {}) {
       error,
       request,
       response: extra.responseBody !== undefined || extra.status ? { status: extra.status || error.status, body: extra.responseBody !== undefined ? maskSmall(extra.responseBody, MAX_RESPONSE_BYTES) : undefined } : undefined,
-      actor: extra.actor || (r && cfg.resolveActor ? safe(() => cfg.resolveActor(r)) : null) || undefined,
+      actor,
       steps: steps.length ? steps.slice(-MAX_STEPS) : undefined,
       data: extra.data ? maskValue(extra.data) : undefined,
       suppressed: gate.suppressed || undefined,
@@ -511,7 +609,61 @@ function capture(err, req, extra = {}) {
   } catch (e) {
     try { if (cfg.log) cfg.log('errorTracker: capture failed', e && e.message); } catch { /* never throw */ }
   }
-  return formatCode(code || newCode('TQ'));
+  return formatCode(code || newCode());
+}
+
+/**
+ * A code Touchque shows a person for a situation it handled without an error
+ * of its own (a sign-in request that cannot be used, a refusal no customer
+ * organisation can look up): kept as a 'reference' event, Touchque's own
+ * unless it names an organisation, so support finds it on the Errors page. Always a new code; the request keeps
+ * any error code it has for its 5xx answer. The request goes without its body
+ * (sign-in bodies hold addresses and secrets): what happened is in `data`.
+ * Returns the shown code (7K2-P9Q-XMA). Never throws.
+ * what: { type, message, errorCode, status, data, actor, owner, product }
+ */
+function reference(req, what = {}) {
+  const code = newCode();
+  try {
+    const ctx = als.getStore();
+    const r = req || (ctx && ctx.req) || null;
+    const error = {
+      type: cut(typeof what.type === 'string' && what.type ? what.type : 'Reference', 100),
+      message: maskString(typeof what.message === 'string' ? what.message : '', MAX_STRING),
+      status: Number(what.status) || undefined,
+      code: what.errorCode ? cut(String(what.errorCode), 100) : undefined,
+    };
+    const request = r ? { ...requestPart(r), body: undefined, bodyBytes: undefined } : undefined;
+    const fingerprint = fingerprintOf(cfg.service, error.type, request && request.route, null, error.code || error.message);
+    const actor = what.actor || (r && cfg.resolveActor ? safe(() => cfg.resolveActor(r)) : null) || undefined;
+    const gate = throttled(fingerprint, actor);
+    if (gate.drop) return formatCode(code);
+    const steps = (r && r._tq && r._tq.steps) || (ctx && ctx.steps) || [];
+    enqueue(shrink({
+      v: 1,
+      code,
+      owner: ownerOf(what.owner, r),
+      product: productOf(what.product, r),
+      service: cfg.service,
+      release: cfg.release,
+      host: os.hostname(),
+      env: cfg.env,
+      kind: 'reference',
+      severity: 'warning',
+      occurredAt: new Date().toISOString(),
+      fingerprint,
+      error,
+      request,
+      response: error.status ? { status: error.status } : undefined,
+      actor,
+      steps: steps.length ? steps.slice(-MAX_STEPS) : undefined,
+      data: what.data ? maskValue(what.data) : undefined,
+      suppressed: gate.suppressed || undefined,
+    }));
+  } catch (e) {
+    try { if (cfg.log) cfg.log('errorTracker: reference failed', e && e.message); } catch { /* never throw */ }
+  }
+  return formatCode(code);
 }
 
 /**
@@ -587,9 +739,26 @@ const queue = [];
 let timer = null;
 let sending = false;
 let backoff = 0;
+let refusedWarnedAt = 0;
+const REFUSED_WARN_MS = 10 * 60 * 1000;
 
 function spill(event) {
   try { process.stdout.write(`${JSON.stringify({ tq_error_event: event })}\n`); } catch { /* nothing left */ }
+}
+
+/**
+ * The collector refused a batch (a 4xx: a bad signature, a clock too far off,
+ * a body too large). Sending it again would not help, so its events go to
+ * this process's log instead, and a warning says why at most every 10 minutes.
+ */
+function refused(res, batch) {
+  for (const b of batch) spill(b.event);
+  if (cfg.env === 'test' || Date.now() - refusedWarnedAt < REFUSED_WARN_MS) return;
+  refusedWarnedAt = Date.now();
+  res.text().then((text) => {
+    const said = safe(() => JSON.parse(text).error, null) || String(text || '').slice(0, 100);
+    console.warn(`errorTracker: the collector refused ${batch.length} event(s): ${res.status}${said ? ` ${said}` : ''}; they were written to this log`);
+  }).catch(() => {});
 }
 
 function enqueue(event) {
@@ -637,13 +806,31 @@ async function collectorFetch(method, pathWithQuery, body, { timeoutMs = 5000 } 
   return res;
 }
 
+/** Lets the service add to a batch (enrich) for at most ENRICH_MS; never fails the send. */
+async function enriched(events) {
+  if (!cfg.enrich) return;
+  let timer;
+  try {
+    await Promise.race([
+      Promise.resolve().then(() => cfg.enrich(events)),
+      new Promise((resolve) => { timer = setTimeout(resolve, ENRICH_MS); if (timer.unref) timer.unref(); }),
+    ]);
+  } catch (e) {
+    try { if (cfg.log) cfg.log('errorTracker: enrich failed', e && e.message); } catch { /* never throw */ }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function flush() {
   if (sending || !queue.length || !cfg.url || !cfg.secret) return;
   sending = true;
   const batch = queue.splice(0, BATCH);
   try {
+    await enriched(batch.map((b) => b.event));
     const res = await collectorFetch('POST', '/v1/ingest', { events: batch.map((b) => b.event) });
     if (!res.ok && res.status >= 500) throw new Error(`collector answered ${res.status}`);
+    if (!res.ok) refused(res, batch);
     backoff = 0;
   } catch {
     const now = Date.now();
@@ -687,7 +874,7 @@ function verifyTicket(ticket, secret = cfg.secret) {
 // ---------------------------------------------------------------- setup
 
 function configure(options = {}) {
-  for (const k of ['service', 'release', 'url', 'secret', 'env', 'resolveSpace', 'resolveActor', 'routeOf', 'log']) {
+  for (const k of ['service', 'release', 'url', 'secret', 'env', 'resolveOwner', 'resolveProduct', 'product', 'enrich', 'resolveActor', 'routeOf', 'log']) {
     if (options[k] !== undefined) cfg[k] = options[k];
   }
   return module.exports;
@@ -701,8 +888,8 @@ function _reset() {
 }
 
 module.exports = {
-  ALPHABET, CODE_RE, configure, newCode, formatCode, parseCode,
-  requestId, answer500, capture, step, prismaSteps, wrapFetch, axiosSteps, noteLogged, installProcessHooks, currentRequest,
+  ALPHABET, CODE_RE, configure, newCode, formatCode, parseCode, readCode,
+  requestId, answer500, capture, reference, step, prismaSteps, wrapFetch, axiosSteps, noteLogged, installProcessHooks, currentRequest,
   flush, collectorFetch, sign, verifySignature, issueTicket, verifyTicket,
   maskString, maskValue, maskHeaders, maskBody, fingerprintOf, frames,
   _internals: { queue, cfg, als, secretName, validTckn, shrink, _reset },

@@ -2,6 +2,22 @@
 
 
 
+## 4.8.5 (2026-12-09)
+
+- Error codes have one form for every product and organisation: 9 characters shown as 7K2-P9Q-XMA, without
+  TQ- or OR-. Whose error it is (Touchque's own or an organisation's) and the product it happened in are kept
+  with the event, not in the code: this server's own errors are the MCP product's, and an error a signed-in
+  member meets is their organisation's. touchque_explain_case takes any spelling (lower case, spaces, no dashes)
+  and still reads the older TQ-7K2P-9QXM and OR-7K2P-9QXM.
+- The error tracker matches the other services: a code made for a refusal Touchque handled is its own event
+  (kind reference), one-time and pairing codes under a key named "code" are masked, words are never read as
+  codes, and a batch the error collector refuses is written to the server log with a warning instead of being
+  dropped.
+- Bundles: the server SDKs as released on 2026-12-08 (6.2.0, Go 6.3.0), so get_touchque_docs and get_sdk_types
+  describe caseCode, requestId and the X-Request-Id option, with the error-code text above (the dashboard's
+  Errors page opens the code; the request id shows in the error opened there). The .NET, web and
+  React bundles stay as they were until those SDKs are released again.
+
 ## 4.8.4 (2026-12-07)
 
 - touchque_add_redirect_uri waits for the person's phone, as touchque_create_api_key does. A redirect URI decides

@@ -25,7 +25,10 @@ module Touchque
 
     # Anything left nil falls back to the environment: TQ_API_KEY, TQ_API_SECRET and
     # TQ_API_URL (default https://api.touchque.com). +timeout+ is seconds per request.
-    def initialize(api_key: nil, api_secret: nil, base_url: nil, timeout: 10)
+    # +request_id+: a callable returning your own request id for the current call, sent as
+    # X-Request-Id (1-64 of A-Z a-z 0-9 . _ -); called once per API request. When it is nil,
+    # returns nil or returns an invalid id, the SDK sends "rq_" and 16 random characters.
+    def initialize(api_key: nil, api_secret: nil, base_url: nil, timeout: 10, request_id: nil)
       api_key ||= ENV.fetch("TQ_API_KEY", nil)
       api_secret ||= ENV.fetch("TQ_API_SECRET", nil)
       base_url ||= ENV["TQ_API_URL"].to_s.empty? ? DEFAULT_BASE_URL : ENV.fetch("TQ_API_URL")
@@ -33,7 +36,8 @@ module Touchque
       raise ConfigError, "api_key must start with \"tq_\". Did you accidentally swap api_key and api_secret?" unless api_key.start_with?("tq_")
 
       Util.assert_safe_url!(base_url, "base_url")
-      @http = transport(api_key: api_key, api_secret: api_secret, base_url: base_url.chomp("/"), timeout: timeout)
+      @http = transport(api_key: api_key, api_secret: api_secret, base_url: base_url.chomp("/"), timeout: timeout,
+                            request_id: request_id)
       @auth = Resources::Auth.new(@http)
       @login = Resources::Login.new(@http)
       @webauthn = Resources::WebAuthn.new(@http)
@@ -156,10 +160,21 @@ module Touchque
       false
     end
 
-    # "Why?" case code of a refusal (+K7P-2QX+): show it to the user ("Tell your
-    # support team: K7P-2QX"); your team opens the decision by it in the dashboard.
+    # The code to show the user ("Tell support: 7K2-P9Q-XMB"): a refusal's "Why?" case
+    # code (+K7P-2QX+), or a 5xx answer's error code (9 characters, XXX-XXX-XXX); your team
+    # opens it in the dashboard. nil when the answer has none.
     def case_code
       @data["caseCode"].is_a?(String) ? @data["caseCode"] : nil
+    end
+
+    # The call's X-Request-Id (Touchque's answer header, else the body's, else the one
+    # sent): log it; your team can search it in the dashboard.
+    attr_reader :request_id
+
+    # @api private: sets the call's X-Request-Id; returns self.
+    def with_request_id(request_id)
+      @request_id = request_id
+      self
     end
 
     # Where to send the person instead (help desk: +never_locked_out+).
@@ -262,7 +277,11 @@ module Touchque
   # The request never reached Touchque (DNS, connection refused, timeout). Unlike
   # APIError, generally safe to retry.
   class NetworkError < Error
-    def initialize(message)
+    # The X-Request-Id the SDK sent, when the request got that far: log it.
+    attr_reader :request_id
+
+    def initialize(message, request_id: nil)
+      @request_id = request_id
       super("Touchque: network request failed: #{message}")
     end
   end

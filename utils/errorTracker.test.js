@@ -64,15 +64,15 @@ function request(app) {
 
 const SECRET = 'x'.repeat(40);
 
-function collector() {
+function collector(status = 200) {
   const received = [];
   const server = http.createServer((req, res) => {
     let raw = '';
     req.on('data', (c) => { raw += c; });
     req.on('end', () => {
       received.push({ path: req.url, sig: req.headers['x-tq-errors-sig'], raw, body: JSON.parse(raw || '{}') });
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end('{"stored":1}');
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(status === 200 ? '{"stored":1}' : '{"error":"bad_signature"}');
     });
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, received, url: `http://127.0.0.1:${server.address().port}` })));
@@ -80,26 +80,51 @@ function collector() {
 
 afterEach(() => {
   tracker._internals._reset();
-  tracker.configure({ url: null, secret: null, resolveSpace: null, resolveActor: null, routeOf: null, service: 'test' });
+  tracker.configure({ url: null, secret: null, resolveOwner: null, resolveProduct: null, product: null, enrich: null, resolveActor: null, routeOf: null, service: 'test' });
 });
 
 describe('codes', () => {
-  test('new codes use the space and the alphabet, and format and parse back', () => {
-    for (let i = 0; i < 200; i += 1) {
-      const tq = tracker.newCode('TQ');
-      expect(tq).toMatch(/^TQ[A-HJ-NP-Z2-9]{8}$/);
-      expect(tracker.parseCode(tracker.formatCode(tq))).toBe(tq);
+  test('a new code is 9 characters of the alphabet, shown XXX-XXX-XXX, and parses back', () => {
+    for (let i = 0; i < 2000; i += 1) {
+      const code = tracker.newCode();
+      expect(code).toMatch(/^[A-HJ-NP-Z2-9]{9}$/);
+      const shown = tracker.formatCode(code);
+      expect(shown).toMatch(/^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/);
+      expect(tracker.parseCode(shown)).toBe(code);
+      expect(tracker.readCode(shown)).toBe(code);
     }
-    expect(tracker.newCode('OR')).toMatch(/^OR/);
-    expect(tracker.newCode('nope')).toMatch(/^TQ/);
   });
 
-  test('parse accepts what people type and refuses decision codes', () => {
+  test('parse takes any case, spaces and missing dashes, and the older forms', () => {
+    for (const typed of ['7K2-P9Q-XMA', ' 7k2-p9q-xma ', '7K2P9QXMA', '7k2 p9q xma', '7K2P9Q-XMA', '7K2 - P9Q - XMA']) {
+      expect(tracker.parseCode(typed)).toBe('7K2P9QXMA');
+    }
     expect(tracker.parseCode(' tq-7k2p-9qxm ')).toBe('TQ7K2P9QXM');
+    expect(tracker.parseCode('TQ7K2P9QXM')).toBe('TQ7K2P9QXM');
     expect(tracker.parseCode('0R-7K2P-9QXM')).toBe('OR7K2P9QXM');
-    expect(tracker.parseCode('K7P-2QX')).toBeNull();
-    expect(tracker.parseCode('TQ-7K2P-9QX0')).toBeNull();
+    expect(tracker.parseCode('OR7K2P9QXM')).toBe('OR7K2P9QXM');
+    expect(tracker.parseCode('7K2P-9QXM')).toBe('TQ7K2P9QXM');
     expect(tracker.formatCode('TQ7K2P9QXM')).toBe('TQ-7K2P-9QXM');
+    expect(tracker.formatCode('OR7K2P9QXM')).toBe('OR-7K2P-9QXM');
+    expect(tracker.formatCode('7K2P9QXMA')).toBe('7K2-P9Q-XMA');
+  });
+
+  test('decision codes, ticket numbers, support references and odd lengths are not codes', () => {
+    for (const notACode of ['K7P-2QX', 'K7P2QX', 'TQ-7K2P-9QX0', '7K2P9QXM', 'canceled', 'TQ-7K3P9Q', 'TQ7K3P9Q',
+      '1A2B-3C4D', '2A3B-4C5D', '7K2-P9Q-XM1', '7K2-P9Q-XMAB', 'OR-7K2P-9QX', '', null, 42]) {
+      expect(tracker.parseCode(notACode)).toBeNull();
+    }
+    expect(tracker.formatCode('7K2-P9Q-XMA')).toBeNull();
+    expect(tracker.formatCode('K7P2QX')).toBeNull();
+  });
+
+  test('readCode takes only the exact forms a program sends: never a word or a case code', () => {
+    expect(tracker.readCode('7K2-P9Q-XMA')).toBe('7K2P9QXMA');
+    expect(tracker.readCode('TQ-7K2P-9QXM')).toBe('TQ7K2P9QXM');
+    expect(tracker.readCode('OR7K2P9QXM')).toBe('OR7K2P9QXM');
+    for (const notACode of ['UNHANDLED', 'unhandled', 'REQUESTED', '7K2P9QXMA', '7k2-p9q-xma', '7K2 P9Q XMA', 'K7P-2QX', '7K2P-9QXM', null]) {
+      expect(tracker.readCode(notACode)).toBeNull();
+    }
   });
 });
 
@@ -107,7 +132,7 @@ describe('masking', () => {
   test('secret fields are masked, plain values and e-mail addresses kept', () => {
     const out = tracker.maskValue({
       email: 'ada@example.com', password: 'hunter2', otpCode: '123456', error: 'INVALID_GRANT', country: 'TR',
-      nested: { refreshToken: 'abc', amount: 12 }, caseCode: 'TQ-7K2P-9QXM', code: 'server_error', phone: '+905321234567',
+      nested: { refreshToken: 'abc', amount: 12 }, caseCode: '7K2-P9Q-XMA', code: 'server_error', phone: '+905321234567',
     });
     expect(out.email).toBe('ada@example.com');
     expect(out.password).toBe('[masked]');
@@ -115,9 +140,22 @@ describe('masking', () => {
     expect(out.error).toBe('INVALID_GRANT');
     expect(out.country).toBe('TR');
     expect(out.nested).toEqual({ refreshToken: '[masked]', amount: 12 });
-    expect(out.caseCode).toBe('TQ-7K2P-9QXM');
+    expect(out.caseCode).toBe('7K2-P9Q-XMA');
     expect(out.code).toBe('server_error');
     expect(out.phone).not.toContain('1234');
+  });
+
+  test('codes people read out stay, one-time codes are masked', () => {
+    const out = tracker.maskValue({
+      caseCode: '7K2-P9Q-XMA', errorCode: 'K7P-2QX', older: { caseCode: 'TQ-7K2P-9QXM' },
+      a: { code: '4829-3576' }, b: { code: '482935' }, c: { code: 'ABCD2345' }, d: { code: 'WDJB-MJHT' },
+      e: { code: 'TQ-7K2P-9QXM' }, f: { code: 'TQ7K2P9QXM' }, g: { code: 'server_error' }, h: { code: '7K2-P9Q-XMA' },
+    });
+    expect(out.caseCode).toBe('7K2-P9Q-XMA');
+    expect(out.errorCode).toBe('K7P-2QX');
+    expect(out.older).toEqual({ caseCode: 'TQ-7K2P-9QXM' });
+    for (const key of ['a', 'b', 'c', 'd', 'e', 'f', 'h']) expect(out[key]).toEqual({ code: '[masked]' });
+    expect(out.g).toEqual({ code: 'server_error' });
   });
 
   test('tokens, keys, query secrets, cards and ID numbers inside text are masked', () => {
@@ -181,7 +219,7 @@ describe('express', () => {
       const res = await request(app()).post('/orgs/o1/thing?x=1&token=abc').set('X-Request-Id', 'rq_test_1').set('Authorization', 'Bearer zzz').set('x-test-org', 'o1')
         .send({ name: 'A', password: 'p' });
       expect(res.status).toBe(500);
-      expect(res.body.caseCode).toMatch(/^TQ-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/);
+      expect(res.body.caseCode).toMatch(/^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/);
       expect(res.body.requestId).toBe('rq_test_1');
       expect(res.headers['x-request-id']).toBe('rq_test_1');
       await tracker.flush();
@@ -213,7 +251,7 @@ describe('express', () => {
       tracker.configure({ service: 'sso', url: c.url, secret: SECRET });
       const res = await request(app()).get('/own500');
       expect(res.body).toMatchObject({ error: 'server_error', message: 'Could not do it' });
-      expect(res.body.caseCode).toMatch(/^TQ-/);
+      expect(res.body.caseCode).toMatch(/^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/);
       expect(res.body.requestId).toMatch(/^rq_/);
       await tracker.flush();
       const ev = c.received[0].body.events[0];
@@ -232,10 +270,68 @@ describe('express', () => {
     expect(tracker._internals.queue).toHaveLength(0);
   });
 
-  test('the space comes from the app: an API key request is OR', async () => {
-    tracker.configure({ service: 'auth', url: 'http://127.0.0.1:9', secret: SECRET, resolveSpace: (req) => (req.headers['x-api-key'] ? 'OR' : 'TQ') });
+  test('the owner and the product come from the app, never from the code', async () => {
+    tracker.configure({
+      service: 'auth', url: 'http://127.0.0.1:9', secret: SECRET,
+      resolveOwner: (req) => (req.headers['x-platform'] ? 'touchque' : null),
+      resolveProduct: (req) => (req.headers['x-api-key'] ? 'two_factor_api' : null),
+      product: 'sso',
+    });
     const res = await request(app()).get('/own500').set('x-api-key', 'k');
-    expect(res.body.caseCode).toMatch(/^OR-/);
+    expect(res.body.caseCode).toMatch(/^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/);
+    const event = tracker._internals.queue.at(-1).event;
+    expect(event.product).toBe('two_factor_api');
+    expect(event.owner).toBeUndefined();
+    expect(event.space).toBeUndefined();
+    await request(app()).get('/own500').set('x-platform', '1');
+    expect(tracker._internals.queue.at(-1).event).toMatchObject({ owner: 'touchque', product: 'sso' });
+  });
+
+  test('an owner or product that is not one of ours is left out', async () => {
+    tracker.configure({ service: 'auth', url: 'http://127.0.0.1:9', secret: SECRET, resolveOwner: () => 'OR', resolveProduct: () => 'Two Factor!' });
+    await request(app()).get('/own500');
+    const event = tracker._internals.queue.at(-1).event;
+    expect(event.owner).toBeUndefined();
+    expect(event.product).toBeUndefined();
+  });
+});
+
+describe('reference', () => {
+  test('a situation Touchque handled gets its own event code, and the event carries its masked details', () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    const shown = tracker.reference(null, {
+      type: 'SignInError', message: 'This sign-in request cannot be used', errorCode: 'app_request_invalid', status: 400,
+      data: { clientId: 'dashboard-client', token: 'abc' },
+    });
+    expect(shown).toMatch(/^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/);
+    expect(tracker._internals.queue).toHaveLength(1);
+    const { event } = tracker._internals.queue[0];
+    expect(event.code).toBe(tracker.parseCode(shown));
+    expect(event.space).toBeUndefined();
+    expect(event.owner).toBeUndefined();
+    expect(event.kind).toBe('reference');
+    expect(event.severity).toBe('warning');
+    expect(event.error).toEqual({ type: 'SignInError', message: 'This sign-in request cannot be used', status: 400, code: 'app_request_invalid' });
+    expect(event.response).toEqual({ status: 400 });
+    expect(event.data).toEqual({ clientId: 'dashboard-client', token: '[masked]' });
+  });
+
+  test('the request goes along without its body', () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    const req = {
+      method: 'POST', originalUrl: '/sso/authenticate?x=1', query: { x: '1' }, ip: '203.0.113.5',
+      headers: { 'content-type': 'application/json', 'user-agent': 'UA' }, body: { email: 'ada@example.com', password: 'p' },
+    };
+    tracker.reference(req, { type: 'SignInError', errorCode: 'app_request_invalid', status: 400 });
+    const { event } = tracker._internals.queue[0];
+    expect(event.request.method).toBe('POST');
+    expect(event.request.query).toEqual({ x: '1' });
+    expect(event.request.body).toBeUndefined();
+  });
+
+  test('without a collector a reference code is still made and nothing is queued', () => {
+    expect(tracker.reference(null, { type: 'SignInError' })).toMatch(/^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/);
+    expect(tracker._internals.queue).toHaveLength(0);
   });
 });
 
@@ -253,12 +349,84 @@ describe('queue', () => {
     expect(tracker._internals.queue).toHaveLength(1);
   });
 
+  test('a batch the collector refuses goes to the log and is not sent again', async () => {
+    const c = await collector(401);
+    const written = [];
+    const write = process.stdout.write;
+    process.stdout.write = (chunk, ...rest) => {
+      if (String(chunk).includes('tq_error_event')) { written.push(String(chunk)); return true; }
+      return write.call(process.stdout, chunk, ...rest);
+    };
+    try {
+      tracker.configure({ service: 'sso', url: c.url, secret: SECRET });
+      const shown = tracker.capture(new Error('refused'));
+      await tracker.flush();
+      expect(c.received).toHaveLength(1);
+      expect(tracker._internals.queue).toHaveLength(0);
+      expect(written).toHaveLength(1);
+      expect(JSON.parse(written[0]).tq_error_event.code).toBe(tracker.parseCode(shown));
+    } finally {
+      process.stdout.write = write;
+      c.server.close();
+    }
+  });
+
+  test('enrich may add to a batch before it is sent, and a failing enrich still sends it', async () => {
+    const c = await collector();
+    try {
+      tracker.configure({
+        service: 'auth', url: c.url, secret: SECRET,
+        enrich: async (events) => { for (const e of events) e.actor = { ...(e.actor || {}), orgId: 'org-1' }; },
+      });
+      tracker.capture(new Error('one'), null, { actor: { type: 'api_key', workspaceId: 'int-1' } });
+      await tracker.flush();
+      expect(c.received[0].body.events[0].actor).toEqual({ type: 'api_key', workspaceId: 'int-1', orgId: 'org-1' });
+      tracker.configure({ enrich: () => { throw new Error('lookup down'); } });
+      tracker.capture(new Error('two'));
+      await tracker.flush();
+      expect(c.received).toHaveLength(2);
+      expect(c.received[1].body.events[0].error.message).toBe('two');
+    } finally {
+      c.server.close();
+    }
+  });
+
   test('a burst of one error is cut per minute but every call gets a code', () => {
     tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
     const codes = new Set();
     for (let i = 0; i < 100; i += 1) codes.add(tracker.capture(new Error('same')));
     expect(codes.size).toBe(100);
     expect(tracker._internals.queue.length).toBeLessThanOrEqual(30);
+  });
+
+  test("one organisation's burst does not cut another organisation's events of the same error", () => {
+    tracker.configure({ service: 'auth', url: 'http://127.0.0.1:9', secret: SECRET });
+    const realNow = Date.now;
+    Date.now = () => 1800000000000; // one minute throughout
+    try {
+      for (let i = 0; i < 40; i += 1) tracker.capture(new Error('same'), null, { actor: { type: 'api_key', workspaceId: 'int-a' } });
+      const fromA = tracker._internals.queue.length;
+      expect(fromA).toBeLessThanOrEqual(30);
+      tracker.capture(new Error('same'), null, { actor: { type: 'api_key', workspaceId: 'int-b' } });
+      tracker.capture(new Error('same'), null, { actor: { type: 'member', orgId: 'org-c' } });
+      expect(tracker._internals.queue).toHaveLength(fromA + 2);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  test('requests naming many organisations cannot multiply the allowance: past 10 a minute they count with the rest', () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    const realNow = Date.now;
+    Date.now = () => 1800000000000; // one minute throughout
+    try {
+      for (let i = 0; i < 200; i += 1) tracker.capture(new Error('made up'), null, { actor: { type: 'anonymous', orgId: `org-${i}` } });
+    } finally {
+      Date.now = realNow;
+    }
+    const orgs = tracker._internals.queue.map((q) => q.event.actor.orgId);
+    expect(orgs).toHaveLength(10 + 30);
+    expect(orgs.slice(0, 10)).toEqual(Array.from({ length: 10 }, (_, i) => `org-${i}`));
   });
 
   test('a logged error is kept as a warning once', () => {

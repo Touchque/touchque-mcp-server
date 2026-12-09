@@ -132,7 +132,7 @@ const TOOLS = [
   },
   {
     name: "touchque_explain_case",
-    description: "Explains a Touchque code: a case code (like K7P-2QX) from a refused sign-in or approval, or an error code (like TQ-7K2P-9QXM or OR-7K2P-9QXM): what happened and why.",
+    description: "Explains a Touchque code: a case code (like K7P-2QX) from a refused sign-in or approval, or an error code (like 7K2-P9Q-XMA; older TQ- and OR- codes still work): what happened and why.",
     inputSchema: { type: "object", properties: { code: STR }, required: ["code"] },
     annotations: { readOnlyHint: true, title: "Explain a case or error code" },
   },
@@ -899,9 +899,9 @@ async function call(name, args, ws, core, config) {
 
   if (name === "touchque_explain_case") {
     const event = errorTracker.parseCode(String(args.code || ""));
-    if (event) return text(json(await ws.dash("GET", `/v1/errors/${errorTracker.formatCode(event)}`)));
+    if (event) return text(json(await ws.dash("GET", `/v1/errors/${event}`)));
     const c = String(args.code || "").trim().toUpperCase();
-    if (!/^[A-Z0-9]{3}-?[A-Z0-9]{3}$/.test(c)) return fail("A case code looks like K7P-2QX; an error code like TQ-7K2P-9QXM");
+    if (!/^[A-Z0-9]{3}-?[A-Z0-9]{3}$/.test(c)) return fail("A case code looks like K7P-2QX; an error code like 7K2-P9Q-XMA (older TQ- and OR- codes still work).");
     const code = c.includes("-") ? c : `${c.slice(0, 3)}-${c.slice(3)}`;
     return text(json(await ws.dash("GET", `/v1/cases/${encodeURIComponent(code)}`)));
   }

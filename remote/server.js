@@ -34,11 +34,12 @@ const tools = require("./tools");
 const prompts = require("./prompts");
 const errorTracker = require("../utils/errorTracker");
 
-// Error tracking (utils/errorTracker.js): Touchque's own product, so every
-// event is in the TQ space; the actor is the signed-in member.
+// Error tracking (utils/errorTracker.js): every event is the MCP product's.
+// The actor is the signed-in member with their organisation, which makes the
+// event that organisation's error; an event without one is Touchque's own.
 errorTracker.configure({
   service: "mcp",
-  resolveSpace: () => "TQ",
+  product: "mcp",
   resolveActor: (req) => (req.mcpClaims ? { type: "member", userId: req.mcpClaims.sub || null, orgId: req.mcpClaims.org_id || null } : { type: "anonymous" }),
 });
 

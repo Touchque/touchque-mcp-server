@@ -13,6 +13,11 @@
 // which runs apart from the product databases. Nothing here ever waits for the
 // collector or throws into the caller.
 //
+// A request keeps the last Error given to console.error, to the logger or to
+// logged() while it runs: when it then answers 500 or more, that error is
+// filed under the request's code with its own stack, its causes and the place
+// that answered, instead of a stand-in pointing at the answer.
+//
 // This file is byte-identical in touchque-sso-backend, touchque-authenticator-
 // backend, touchque-dashboard-backend and touchque-mcp-server: change it in
 // all four (utils/errorTracker.sync.test.js compares the hash).
@@ -20,6 +25,7 @@
 const crypto = require('crypto');
 const os = require('os');
 const { AsyncLocalStorage } = require('async_hooks');
+const { isNativeError } = require('util').types;
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 // A stored event code (7K2P9QXMA) and how it is shown (7K2-P9Q-XMA).
@@ -52,6 +58,11 @@ const PER_FINGERPRINT_PER_MINUTE = 30;
 const SCOPES_PER_FINGERPRINT = 10;
 const ENRICH_MS = 2000;
 const TICKET_TTL_SEC = 12 * 60 * 60;
+// A warning logged while a request runs waits this long at most for the
+// answer, so a 500 that follows can take it over under the same code.
+const HOLD_MS = 15000;
+const MAX_CAUSES = 3;
+const CAUSE_STACK = 2000;
 
 const als = new AsyncLocalStorage();
 const nativeFetch = typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null;
@@ -139,11 +150,11 @@ function readCode(value) {
 // Field names never kept (lower-case, without - _ or spaces): the same rules
 // as the request log snapshot (utils/requestSnapshot.js in the authenticator).
 const SECRET_WORD = /(accountnumber|accountno|cardnumber|password|passwd|passphrase|passcode|secret|token|apikey|privatekey|signingkey|masterkey|encryptionkey|credential|signature|cookie|authorization|seed|assertion|attestation|hmac|otp|recoverycode|backupcode|clientdatajson|authenticatordata|userhandle|samlresponse|samlrequest|relaystate|magiclink|resetlink|invitelink|sessionid|nationalid)/;
-const SECRET_END = /(code|codes|key|keys|pin|challenge|response|proof|nonce|sid|jwt|verifier|grant|sealed|magic|dpop|cvv|cvc|iban|ssn|tckn|tcno|rawid|sig|pass|pwd|link|ticket|invitation|invite|devicerisk)$/;
+const SECRET_END = /(code|codes|key|keys|pin|challenge|response|proof|nonce|sid|jwt|verifier|grant|sealed|magic|dpop|cvv|cvc|iban|ssn|tckn|tcno|rawid|sig|pass|pwd|link|ticket|invitation|invite|devicerisk|hash)$/;
 const PLAIN_CODE = /^(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|P\d{4}|[A-Z]{2,3}|[a-z]{2,3}(?:-[A-Z]{2})?|[a-z][a-z0-9]*(?:_[a-z0-9]+)+)$/;
 const CODE_LIKE = /(code|codes|response)$/;
 // Keys whose value is a case or event code stay readable (codeValue).
-const CASE_FIELD = /^(casecode|errorcode|code)$/;
+const CASE_FIELD = /^(casecode|errorcode|warningcode|code)$/;
 const PHONE_NAME = /(phone|phonenumber|mobile|msisdn|tel|telephone|gsm|cell)$/;
 
 const HEADER_KEEP = new Set(['user-agent', 'origin', 'referer', 'content-type', 'content-length', 'accept', 'accept-language',
@@ -158,10 +169,38 @@ const PEM = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVAT
 const QUERY_SECRET = /([?&#](?:[A-Za-z0-9_.-]*?(?:token|secret|password|passwd|code|key|sig|signature|ticket|assertion|otp|session)[A-Za-z0-9_.-]*)=)[^&#\s"']+/gi;
 const LONG_OPAQUE = /\b[A-Za-z0-9+_-]{40,}={0,2}/g;
 const PHONE = /(\+)(\d)[\d\s().-]{7,}(\d{2})\b/g;
+// A Turkish mobile number written without '+': 0532 123 45 67, 05321234567,
+// 532-123-45-67, (0532) 123 45 67, 90 532…, 0090 532…; never part of a longer
+// run of digits or letters (an id, a time, a version, an event code).
+const PHONE_LOCAL = /(?<![\w.+])(?:00[ .-]?)?(?:90[ .-]?)?(?:\(0?5\d{2}\)|0?[ .-]?5\d{2})[ .-]?\d{3}[ .-]?\d{2}[ .-]?\d{2}(?!\w)/g;
 const IBAN = /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b/g;
 const CARD = /\b\d(?:[ -]?\d){12,18}\b/g;
 const TCKN = /\b[1-9]\d{10}\b/g;
 const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+const ANSI = /\u001b\[[0-9;]*[A-Za-z]/g;
+const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s/:@]+):([^\s/@]+)@/gi;
+// Password hashes in the crypt format ($2b$…, $argon2id$…) and hex digests.
+const CRYPT_HASH = /\$(?:2[abxy]?|argon2(?:id|i|d)|scrypt|pbkdf2[\w-]*|[156])\$[^\s"'`;)}\]]{8,}/g;
+const HEX_DIGEST = /(?<![\w.-])[0-9a-fA-F]{32,}(?!\w)/g;
+// In a stack a hex run next to a / is a path, kept.
+const HEX_DIGEST_STACK = /(?<![\w./\\-])[0-9a-fA-F]{32,}(?![\w/\\])/g;
+// key: value, key=value and "key": "value" written inside a text.
+const PAIR_KEY = /(?<![\w$\-/\\])(["'`]?)([A-Za-z_$][\w$-]{0,60})\1[ \t]*(?:=>|[:=])[ \t]*/g;
+// A one-time, recovery or backup code written after its name in a sentence
+// ("OTP 482913 expired", "kodunuz: 482913"): masked when it has a digit or is
+// written in groups (ABCDE-FGHJK).
+const SECRET_PHRASE = /(?<![A-Za-z0-9ğüşıöçĞÜŞİÖÇ])(otp|totp|one[- ]time (?:pass)?code|one[- ]time password|(?:recovery|backup|verification|security|sms|2fa|login|sign[- ]in) codes?|pin(?: code)?|passcode|kodunuz|(?:doğrulama|onay|giriş|kurtarma|yedek) kodu?|tek kullanımlık (?:şifre|kod)|şifre(?:niz|si)?|parola(?:nız|sı)?)(\s*[:=]\s*|\s+(?:is\s+|was\s+)?)(["'`]?)([A-Za-z0-9][A-Za-z0-9-]{3,63})\3(?![A-Za-z0-9])/gi;
+// Postgres naming the values of a key: Key (phone)=(05321234567) already exists.
+const PG_KEY = /\bKey \(([^()]{1,200})\)=\(((?:[^()]|\([^()]*\)){0,500})\)/g;
+// A Node error code (ECONNRESET, EAI_AGAIN) under a key named code.
+const NODE_CODE = /^E[A-Z]{2,}(?:_[A-Z]+)*$/;
+// Prisma's "Invalid `prisma.user.create()` invocation" message echoes the
+// call's arguments (an OTP, a recovery code, an address): only the call, where
+// it was made and the reason are kept.
+const PRISMA_CALL = /(?:Invalid|It occurred in the) `[^`\n]{1,200}` invocation/g;
+const STACK_FRAME = /\n {4}at \S/;
+const FRAME_START = /(?:^|\n) {4}at \S/;
+const CONTEXT_LINE = /^\s*(?:→\s*)?\d+(?:\s|$)/;
 
 const MASK = '[masked]';
 
@@ -228,23 +267,175 @@ function cut(text, max) {
 }
 
 /**
- * One string as the tracker may keep it: tokens, keys and secret query values
- * masked; phone numbers, IBANs, card numbers and Turkish ID numbers masked;
- * e-mail addresses kept. `stack: true` keeps long path-like runs (a stack).
+ * A Prisma invocation message cut to the call, where it was made and the
+ * reason: "Invalid `prisma.user.create()` invocation in /app/x.js:5:19:
+ * Unique constraint failed on the fields: (`email`)". The source lines and
+ * arguments Prisma echoes in between are dropped; a stack's frames after the
+ * message stay.
  */
-function maskString(value, max = MAX_STRING, { stack = false } = {}) {
-  let text = String(value);
-  text = text.replace(PEM, MASK).replace(BEARER, (_m, kind) => `${kind} ${MASK}`).replace(JWT, MASK).replace(TQ_KEY, MASK)
-    .replace(QUERY_SECRET, (_m, head) => `${head}${MASK}`);
-  if (!stack) text = text.replace(LONG_OPAQUE, MASK);
-  text = text
+function trimPrisma(text) {
+  if (text.indexOf(' invocation') === -1) return text;
+  PRISMA_CALL.lastIndex = 0;
+  let out = '';
+  let from = 0;
+  let m;
+  for (let n = 0; n < 5 && (m = PRISMA_CALL.exec(text)); n += 1) {
+    const headEnd = m.index + m[0].length;
+    const framesAt = text.slice(headEnd).search(STACK_FRAME);
+    const end = framesAt === -1 ? text.length : headEnd + framesAt;
+    const lines = text.slice(headEnd, end).split('\n');
+    let where = '';
+    let first = 1;
+    if (/^ in\s*$/.test(lines[0]) && lines.length > 1 && /:\d+(?::\d+)?\s*$/.test(lines[1])) {
+      where = ` in ${lines[1].trim()}`;
+      first = 2;
+    } else if (!/^(?: in|:)?\s*$/.test(lines[0])) {
+      lines[0] = lines[0].replace(/^:\s*/, '');
+      first = 0;
+    }
+    // Skipped: the source lines around the call (numbered, the call's line
+    // marked →) and the arguments, which run from the call's line or a line
+    // opening with { or [ to the next empty line.
+    const reason = [];
+    let dump = false;
+    for (const line of lines.slice(first)) {
+      const t = line.trim();
+      if (!t) { dump = false; continue; }
+      if (dump) continue;
+      if (CONTEXT_LINE.test(line)) { if (t[0] === '→') dump = true; continue; }
+      if (t[0] === '{' || t[0] === '[') { dump = true; continue; }
+      if (/^[\s{}[\]()+~?,;-]*$/.test(t)) continue;
+      reason.push(t);
+    }
+    const before = text.slice(from, m.index);
+    const said = reason.slice(0, 8).join(' ');
+    out += `${from === 0 && !before.trim() ? '' : before}${m[0]}${where}${said ? `: ${said.slice(0, 1000)}` : ''}`;
+    from = end;
+    PRISMA_CALL.lastIndex = end;
+  }
+  return from ? out + text.slice(from) : text;
+}
+
+/** Where a value written after a key in a text ends: a quoted string, a bracketed list or object, or a bare word. */
+function pairValueEnd(text, i) {
+  const c = text[i];
+  if (c === '"' || c === "'" || c === '`') {
+    const limit = Math.min(text.length, i + 1001);
+    for (let j = i + 1; j < limit; j += 1) {
+      if (text[j] === '\\') { j += 1; continue; }
+      if (text[j] === c) return j + 1;
+      if (text[j] === '\n') return j;
+    }
+    return limit;
+  }
+  if (c === '[' || c === '{') {
+    const close = c === '[' ? ']' : '}';
+    const limit = Math.min(text.length, i + 2001);
+    let depth = 0;
+    for (let j = i; j < limit; j += 1) {
+      if (text[j] === c) depth += 1;
+      else if (text[j] === close && (depth -= 1) === 0) return j + 1;
+    }
+    const nl = text.indexOf('\n', i);
+    return nl === -1 || nl > limit ? limit : nl;
+  }
+  let j = i;
+  const limit = Math.min(text.length, i + 500);
+  while (j < limit && !/[\s,;)}\]&"'`<>]/.test(text[j])) j += 1;
+  return j;
+}
+
+/** A key's value as it may stay in a text, or null to leave it as written. */
+function pairValue(key, value) {
+  const q = value[0];
+  const quoted = (q === '"' || q === "'" || q === '`') && value.length >= 2 && value[value.length - 1] === q;
+  const inner = quoted ? value.slice(1, -1) : value;
+  if (!inner || inner === MASK || /^(?:null|undefined|true|false|none)$/i.test(inner)) return null;
+  if (PHONE_NAME.test(normName(key))) {
+    if (!/\d{5}/.test(inner.replace(/[\s().-]/g, ''))) return null;
+    const shown = inner.length > 4 ? `${inner.slice(0, 3)}${'•'.repeat(Math.max(3, inner.length - 5))}${inner.slice(-2)}` : MASK;
+    return quoted ? `${q}${shown}${q}` : shown;
+  }
+  if (NODE_CODE.test(inner)) return null;
+  if (!secretName(key, /^-?(?:0|[1-9]\d{0,14})$/.test(inner) ? Number(inner) : inner)) return null;
+  return quoted ? `${q}${MASK}${q}` : MASK;
+}
+
+/** key: value, key=value and "key": "value" inside a text: a secret key's value masked, a phone key's shortened. */
+function maskPairs(text) {
+  PAIR_KEY.lastIndex = 0;
+  let out = '';
+  let from = 0;
+  let m;
+  while ((m = PAIR_KEY.exec(text))) {
+    const norm = normName(m[2]);
+    if (!SECRET_WORD.test(norm) && !SECRET_END.test(norm) && !PHONE_NAME.test(norm)) continue;
+    const start = m.index + m[0].length;
+    if (/[=:!<>]/.test(text[start] || '')) continue;
+    const end = pairValueEnd(text, start);
+    if (end <= start) continue;
+    const shown = pairValue(m[2], text.slice(start, end));
+    if (shown === null) continue;
+    out += text.slice(from, start) + shown;
+    from = end;
+    PAIR_KEY.lastIndex = end;
+  }
+  return from ? out + text.slice(from) : text;
+}
+
+function maskPgKey(m, columns) {
+  const named = columns.split(',').some((c) => {
+    const col = c.trim().replace(/^"|"$/g, '');
+    return secretName(col, 'x') || PHONE_NAME.test(normName(col));
+  });
+  return named ? `Key (${columns})=(${MASK})` : m;
+}
+
+function maskLocalPhone(m) {
+  const digits = m.replace(/\D/g, '');
+  return `${digits[0]}${'•'.repeat(digits.length - 3)}${digits.slice(-2)}`;
+}
+
+function maskPhrase(m, name, sep, q, value) {
+  return /\d/.test(value) || /^[A-Z0-9]+(?:-[A-Z0-9]+)+$/.test(value) ? `${name}${sep}${q}${MASK}${q}` : m;
+}
+
+function maskText(text, stack) {
+  let out = text.replace(PEM, MASK).replace(BEARER, (_m, kind) => `${kind} ${MASK}`).replace(JWT, MASK).replace(TQ_KEY, MASK)
+    .replace(QUERY_SECRET, (_m, head) => `${head}${MASK}`).replace(URL_CREDENTIALS, (_m, scheme, user) => `${scheme}${user}:${MASK}@`);
+  out = maskPairs(out).replace(PG_KEY, maskPgKey).replace(SECRET_PHRASE, maskPhrase).replace(CRYPT_HASH, MASK)
+    .replace(stack ? HEX_DIGEST_STACK : HEX_DIGEST, MASK);
+  if (!stack) out = out.replace(LONG_OPAQUE, MASK);
+  return out
     .replace(PHONE, (m, plus, first, last) => {
       const digits = m.replace(/\D/g, '');
       return digits.length < 9 || digits.length > 15 ? m : `${plus}${first}${'•'.repeat(Math.max(3, digits.length - 3))}${last}`;
     })
+    .replace(PHONE_LOCAL, maskLocalPhone)
     .replace(IBAN, (m) => { const c = m.replace(/ /g, ''); return `${c.slice(0, 4)}${'•'.repeat(Math.max(3, c.length - 8))}${c.slice(-4)}`; })
     .replace(CARD, (m) => { const d = m.replace(/\D/g, ''); return d.length < 13 || d.length > 19 || !luhn(d) ? m : `${'•'.repeat(d.length - 4)}${d.slice(-4)}`; })
     .replace(TCKN, (m) => (validTckn(m) ? `${m.slice(0, 2)}•••••••${m.slice(-2)}` : m));
+}
+
+/**
+ * One string as the tracker may keep it: tokens, keys, secret query values and
+ * the values of secret-named keys written in it (otp: 482913) masked, and
+ * one-time, recovery and backup codes named in a sentence; password hashes and
+ * hex digests masked; a Prisma call's echoed arguments dropped; phone numbers
+ * (with or without '+'), IBANs, card numbers and Turkish ID numbers masked;
+ * e-mail addresses kept. `stack: true` is for a stack: its message is masked
+ * like any text, and its frames keep their long path-like runs.
+ */
+function maskString(value, max = MAX_STRING, { stack = false } = {}) {
+  let text = String(value);
+  if (text.indexOf('\u001b') !== -1) text = text.replace(ANSI, '');
+  text = trimPrisma(text);
+  if (stack) {
+    const at = text.search(FRAME_START);
+    text = at === -1 ? maskText(text, false) : maskText(text.slice(0, at), false) + maskText(text.slice(at), true);
+  } else {
+    text = maskText(text, false);
+  }
   return cut(text, max);
 }
 
@@ -338,14 +529,93 @@ function fingerprintOf(service, type, route, stack, message) {
 
 // ---------------------------------------------------------------- request context
 
+function isError(value) {
+  return value instanceof Error || (value !== null && typeof value === 'object' && isNativeError(value));
+}
+
+/**
+ * An Error logged while a request runs becomes its last logged error (the one
+ * a 5xx answer files); the ones before it are kept by name for that event.
+ */
+function remember(ctx, err) {
+  if (!ctx || !isError(err) || ctx.logged === err) return;
+  if (ctx.logged) {
+    ctx.earlier = (ctx.earlier || []).filter((e) => e !== err && e !== ctx.logged);
+    ctx.earlier.push(ctx.logged);
+    if (ctx.earlier.length > MAX_CAUSES) ctx.earlier.shift();
+  }
+  ctx.logged = err;
+}
+
+function noteConsole(args) {
+  try {
+    const ctx = als.getStore();
+    if (!ctx) return;
+    const err = args.find(isError);
+    if (err) remember(ctx, err);
+  } catch { /* the line is still written */ }
+}
+
+// console.error is wrapped (a Proxy, so a test's spy on it still reads as one)
+// to see the Errors given to it; what it prints is unchanged.
+const ownConsoles = new WeakSet();
+function hookConsole() {
+  try {
+    const current = console.error;
+    if (typeof current !== 'function' || ownConsoles.has(current)) return;
+    const hooked = new Proxy(current, {
+      apply(target, self, args) {
+        noteConsole(args);
+        return Reflect.apply(target, self, args);
+      },
+    });
+    ownConsoles.add(hooked);
+    console.error = hooked;
+  } catch { /* the console stays as it is */ }
+}
+hookConsole();
+
+/**
+ * For a log line that prints only an error's message:
+ * console.error('Sweep failed:', errorTracker.logged(err)). Keeps err as the
+ * current request's last logged error (a 500 that follows files its stack) and
+ * returns its message on one masked line, never an HTTP client's config or the
+ * arguments Prisma echoes. Never throws; a value that is not an Error gives its
+ * masked String().
+ */
+function logged(err) {
+  try {
+    const ctx = als.getStore();
+    if (ctx && isError(err)) remember(ctx, err);
+    const text = isError(err) ? String(err.message || err.name || 'Error') : String(err);
+    return maskString(text, 1000).replace(/\s*[\r\n]+\s*/g, ' ');
+  } catch {
+    return 'error';
+  }
+}
+
+/** The response is done: a warning it held goes out. */
+function ended(ctx) {
+  if (ctx.finished) return;
+  ctx.finished = true;
+  if (ctx.held) {
+    ctx.held.hold = false;
+    ctx.held = null;
+    schedule();
+  }
+}
+
 /**
  * Express middleware: the request id (a valid incoming X-Request-Id or a new
  * rq_…), the X-Request-Id answer header, the start time, and a context the
- * automatic steps (database queries, outgoing calls) are written into. Mount it
- * after the body parsers.
+ * automatic steps (database queries, outgoing calls) and logged errors are
+ * written into. Mount it after the body parsers. A second one on the same
+ * request keeps the first context.
  */
 function requestId() {
   return function tqRequestId(req, res, next) {
+    if (req._tq) return als.run(req._tq, next);
+    hookConsole();
     const incoming = req.headers && req.headers['x-request-id'];
     const id = typeof incoming === 'string' && REQUEST_ID_RE.test(incoming) ? incoming : `rq_${randomChars(16).toLowerCase()}`;
     req.id = id;
@@ -353,13 +623,18 @@ function requestId() {
     const ctx = { req, steps: [] };
     req._tq = ctx;
     try { res.setHeader('X-Request-Id', id); } catch { /* headers already sent */ }
+    if (res && typeof res.once === 'function') {
+      const done = () => ended(ctx);
+      res.once('finish', done);
+      res.once('close', done);
+    }
     als.run(ctx, next);
   };
 }
 
 function currentRequest() {
   const ctx = als.getStore();
-  return ctx ? ctx.req : null;
+  return (ctx && ctx.req) || null;
 }
 
 function addStep(ctx, label, startedAt, ok) {
@@ -483,11 +758,15 @@ function requestPart(req) {
 }
 
 function errorPart(err, extra) {
-  const e = err instanceof Error ? err : new Error(typeof err === 'string' ? err : safe(() => JSON.stringify(err), 'Unknown error'));
+  const e = isError(err) ? err : new Error(typeof err === 'string' ? err : safe(() => JSON.stringify(err), 'Unknown error'));
   const cause = [];
   let c = e.cause;
-  while (c && cause.length < 3) {
-    cause.push({ type: (c && c.name) || typeof c, message: maskString((c && c.message) || String(c), 500) });
+  while (c && cause.length < MAX_CAUSES) {
+    cause.push({
+      type: cut((c && c.name) || typeof c, 100),
+      message: maskString((c && c.message) || safe(() => String(c), ''), 500),
+      stack: typeof c.stack === 'string' ? maskString(c.stack, CAUSE_STACK, { stack: true }) : undefined,
+    });
     c = c && c.cause;
   }
   const status = Number(extra.status || e.status || e.statusCode) || undefined;
@@ -502,12 +781,22 @@ function errorPart(err, extra) {
   };
 }
 
+// What goes first when an event is over MAX_EVENT_BYTES, in order.
+const SHRINK = [
+  (e) => { if (e.request) delete e.request.body; },
+  (e) => { if (e.response) delete e.response.body; },
+  (e) => { delete e.steps; },
+  (e) => { if (e.request) delete e.request.query; },
+  (e) => { if (e.error && Array.isArray(e.error.cause)) e.error.cause = e.error.cause.map(({ stack, ...c }) => c); },
+  (e) => { if (e.data) delete e.data.answeredAt; },
+  (e) => { if (e.error) delete e.error.stack; },
+];
+
 function shrink(event) {
   let text = JSON.stringify(event);
   if (text.length <= MAX_EVENT_BYTES) return event;
-  const drop = [['request', 'body'], ['response', 'body'], ['steps'], ['request', 'query'], ['error', 'stack']];
-  for (const p of drop) {
-    if (p.length === 1) delete event[p[0]]; else if (event[p[0]]) delete event[p[0]][p[1]];
+  for (const drop of SHRINK) {
+    drop(event);
     event.truncated = true;
     text = JSON.stringify(event);
     if (text.length <= MAX_EVENT_BYTES) return event;
@@ -563,27 +852,46 @@ function productOf(given, r) {
   return typeof product === 'string' && PRODUCT_RE.test(product) ? product : undefined;
 }
 
+/** The queued item of a code, while it has not been sent. */
+function queued(code) {
+  for (let i = queue.length - 1; i >= 0; i -= 1) if (queue[i].event.code === code) return queue[i];
+  return null;
+}
+
 /**
  * Records an error and returns its shown code (7K2-P9Q-XMA). Never throws.
  * extra: { status, errorCode, severity: 'error'|'fatal'|'warning', kind, owner,
  *          product, responseBody, actor, data }
+ * One request has one code: a later error of a request that already has one
+ * gives that code back. A warning of the request that has not been sent yet
+ * (a logged error) becomes the error, under the same code. A crash is always
+ * its own event.
  */
 function capture(err, req, extra = {}) {
   let code = null;
   try {
     const ctx = als.getStore();
     const r = req || (ctx && ctx.req) || null;
+    const rctx = (r && r._tq) || null;
     const severity = extra.severity || 'error';
-    if (r && r._tqCode && (r._tqSeverity !== 'warning' || severity === 'warning')) return formatCode(r._tqCode);
-    code = newCode();
-    if (r) { r._tqCode = code; r._tqSeverity = severity; }
+    if (severity === 'warning' && rctx) remember(rctx, err);
+    let upgrade = null;
+    let warned = null;
+    if (r && r._tqCode && severity !== 'fatal') {
+      if (r._tqSeverity !== 'warning' || severity === 'warning') return formatCode(r._tqCode);
+      upgrade = queued(r._tqCode);
+      if (!upgrade) warned = r._tqCode;
+    }
+    code = upgrade ? upgrade.event.code : newCode();
+    if (r && !(severity === 'fatal' && r._tqCode)) { r._tqCode = code; r._tqSeverity = severity; }
     const error = errorPart(err, extra);
     const request = r ? requestPart(r) : undefined;
     const fingerprint = fingerprintOf(cfg.service, error.type, request && request.route, error.stack, error.message);
     const actor = extra.actor || (r && cfg.resolveActor ? safe(() => cfg.resolveActor(r)) : null) || undefined;
-    const gate = throttled(fingerprint, actor);
+    const gate = upgrade ? { drop: false } : throttled(fingerprint, actor);
     if (gate.drop) return formatCode(code);
-    const steps = (r && r._tq && r._tq.steps) || (ctx && ctx.steps) || [];
+    const steps = (rctx && rctx.steps) || (ctx && ctx.steps) || [];
+    const data = { ...(upgrade && upgrade.event.data), ...(warned ? { warningCode: formatCode(warned) } : {}), ...extra.data };
     const event = shrink({
       v: 1,
       code,
@@ -602,10 +910,17 @@ function capture(err, req, extra = {}) {
       response: extra.responseBody !== undefined || extra.status ? { status: extra.status || error.status, body: extra.responseBody !== undefined ? maskSmall(extra.responseBody, MAX_RESPONSE_BYTES) : undefined } : undefined,
       actor,
       steps: steps.length ? steps.slice(-MAX_STEPS) : undefined,
-      data: extra.data ? maskValue(extra.data) : undefined,
+      data: Object.keys(data).length ? maskValue(data) : undefined,
       suppressed: gate.suppressed || undefined,
     });
-    enqueue(event);
+    if (upgrade) {
+      upgrade.event = event;
+      upgrade.hold = false;
+      if (rctx && rctx.held === upgrade) rctx.held = null;
+      schedule();
+    } else {
+      enqueue(event, severity === 'warning' && rctx && !rctx.finished ? rctx : null);
+    }
   } catch (e) {
     try { if (cfg.log) cfg.log('errorTracker: capture failed', e && e.message); } catch { /* never throw */ }
   }
@@ -668,45 +983,155 @@ function reference(req, what = {}) {
 
 /**
  * Express middleware, mounted before the routes: any answer with status 500 or
- * more gets a code (caseCode) and the request id in its JSON body. An answer
- * the error handler already captured reuses that code; a controller's own
- * res.status(500).json(...) is captured here with the body it sent.
+ * more gets a code. A JSON body (res.json, or a JSON object sent as text with
+ * res.send) carries it as caseCode with the request id; a JSON-RPC answer
+ * carries them in error.data, since nothing may be added at its top. An answer
+ * the error handler already captured reuses that code. Otherwise the error the
+ * request logged last is filed under the code, else a stand-in naming the
+ * answer. Any other 5xx (text, res.end) is filed when the answer is done.
  */
 function answer500() {
   return function tqAnswer500(req, res, next) {
-    const json = res.json.bind(res);
-    res.json = function tqJson(body) {
-      try {
-        if (res.statusCode >= 500 && body && typeof body === 'object' && !Array.isArray(body)) {
-          let next = body;
-          if (!body.caseCode) {
-            const code = req._tqCode && req._tqSeverity !== 'warning'
-              ? formatCode(req._tqCode)
-              : capture(answeredError(body, res.statusCode), req, { status: res.statusCode, responseBody: body, errorCode: typeof body.error === 'string' ? body.error : undefined });
-            next = { ...next, caseCode: code };
+    if (res._tqAnswer500) return next();
+    res._tqAnswer500 = true;
+    if (typeof res.json === 'function') {
+      const json = res.json.bind(res);
+      res.json = function tqJson(body, ...rest) {
+        try {
+          if (res.statusCode >= 500 && body && typeof body === 'object' && !Array.isArray(body)) {
+            res._tqAnswered = true;
+            return json(codedBody(req, res, body), ...rest);
           }
-          if (!next.requestId && req.id) next = { ...next, requestId: req.id };
-          return json(next);
-        }
-      } catch { /* answer as asked */ }
-      return json(body);
-    };
+        } catch { /* answer as asked */ }
+        return json(body, ...rest);
+      };
+    }
+    if (typeof res.send === 'function') {
+      const send = res.send.bind(res);
+      res.send = function tqSend(body, ...rest) {
+        try {
+          if (res.statusCode >= 500 && !res._tqAnswered && (body === undefined || typeof body !== 'object' || Buffer.isBuffer(body))) {
+            const parsed = typeof body === 'string' ? jsonObjectIn(body) : null;
+            if (parsed) {
+              res._tqAnswered = true;
+              const coded = codedBody(req, res, parsed);
+              if (coded !== parsed) return send(JSON.stringify(coded), ...rest);
+            } else if (!res._tqSite) {
+              res._tqSite = answeredError(null, res.statusCode);
+              res._tqBody = body;
+            }
+          }
+        } catch { /* answer as asked */ }
+        return send(body, ...rest);
+      };
+    }
+    if (typeof res.once === 'function') res.once('finish', () => answeredUncoded(req, res));
     next();
   };
 }
 
+/**
+ * The stand-in for a 5xx answer no logged error explains: AnsweredWith5xx,
+ * the answer's message, and the stack of the code that sent it (this file's
+ * own frames left out).
+ */
 function answeredError(body, status) {
-  const message = typeof body.message === 'string' ? body.message : typeof body.error === 'string' ? body.error : `HTTP ${status}`;
+  const message = body && typeof body.message === 'string' ? body.message : body && typeof body.error === 'string' ? body.error : `HTTP ${status}`;
   const err = new Error(message);
   err.name = 'AnsweredWith5xx';
+  const lines = String(err.stack || '').split('\n').filter((l) => /^\s+at /.test(l) && !l.includes(__filename));
+  err.stack = [`${err.name}: ${message}`, ...lines].join('\n');
   return err;
 }
 
-/** Called by the logger for logger.error(…, err): a handled error, kept as a warning. */
+/** A JSON object sent as text, or null. */
+function jsonObjectIn(text) {
+  if (text.length > 1024 * 1024 || !/^\s*\{/.test(text)) return null;
+  const value = safe(() => JSON.parse(text));
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+/** A 5xx JSON body with its code and request id: at its top, or in error.data for JSON-RPC. */
+function codedBody(req, res, body) {
+  if (body.jsonrpc !== undefined) {
+    const err = body.error;
+    const fits = err && typeof err === 'object' && !Array.isArray(err);
+    const data = fits ? err.data : undefined;
+    if (data && typeof data === 'object' && data.caseCode) return body;
+    const caseCode = answerCode(req, res, body);
+    if (!fits || (data !== undefined && (data === null || typeof data !== 'object' || Array.isArray(data)))) return body;
+    const own = { ...(data || {}), caseCode };
+    if (!own.requestId && req.id) own.requestId = req.id;
+    return { ...body, error: { ...err, data: own } };
+  }
+  let out = body;
+  if (!body.caseCode) out = { ...out, caseCode: answerCode(req, res, body) };
+  if (!out.requestId && req.id) out = { ...out, requestId: req.id };
+  return out;
+}
+
+/** The code of a 5xx answer: the request's error code, else a new event (answeredWith). */
+function answerCode(req, res, body) {
+  if (req._tqCode && req._tqSeverity !== 'warning') return formatCode(req._tqCode);
+  const status = res.statusCode;
+  const errorCode = typeof body.error === 'string' ? body.error : undefined;
+  return answeredWith(req, answeredError(body, status), { status, responseBody: body, errorCode });
+}
+
+/** A 5xx that went out without a code (text, res.end): its event, filed when the answer is done. */
+function answeredUncoded(req, res) {
+  try {
+    if (res.statusCode < 500 || res._tqAnswered) return;
+    if (req._tqCode && req._tqSeverity !== 'warning') return;
+    const status = res.statusCode;
+    let site = res._tqSite;
+    if (!site) {
+      site = new Error(`HTTP ${status}`);
+      site.name = 'AnsweredWith5xx';
+      site.stack = `${site.name}: ${site.message}`;
+    }
+    answeredWith(req, site, { status, responseBody: res._tqBody });
+  } catch { /* never throw */ }
+}
+
+/**
+ * Files a 5xx answer: the error this request logged last, with its own stack,
+ * data.answered (the status) and data.answeredAt (where the answer was sent),
+ * so both places are there if the logged error was not the one; else the
+ * stand-in `site`.
+ */
+function answeredWith(req, site, extra) {
+  const ctx = req._tq;
+  const err = ctx && ctx.logged;
+  if (!err) return capture(site, req, extra);
+  const data = { answered: extra.status };
+  const at = siteOf(site);
+  if (at) data.answeredAt = at;
+  const earlier = (ctx.earlier || []).filter((e) => e !== err);
+  if (earlier.length) data.alsoLogged = earlier.map((e) => ({ type: cut(e.name || 'Error', 100), message: maskString(e.message || '', 300) }));
+  return capture(err, req, { ...extra, errorCode: err.code ? undefined : extra.errorCode, data });
+}
+
+/** The app frames of where an answer was sent (packages and Node's own left out). */
+function siteOf(err) {
+  const lines = String((err && err.stack) || '').split('\n')
+    .filter((l) => /^\s+at /.test(l) && !l.includes(__filename) && !/node_modules|\(node:|\(internal\/|at node:/.test(l));
+  return lines.length ? maskString(lines.slice(0, 6).map((l) => `    ${l.trim()}`).join('\n'), CAUSE_STACK, { stack: true }) : undefined;
+}
+
+/**
+ * Called by the logger for logger.error(…, err): a handled error, kept as a
+ * warning, and the request's last logged error. While the request runs the
+ * warning waits for its answer (HOLD_MS at most): a 5xx answer turns it into
+ * that error under the same code.
+ */
 function noteLogged(args) {
   try {
-    const err = Array.isArray(args) ? args.find((a) => a instanceof Error) : null;
-    if (!err || err.__tqNoted) return;
+    const err = Array.isArray(args) ? args.find(isError) : null;
+    if (!err) return;
+    const ctx = als.getStore();
+    if (ctx) remember(ctx, err);
+    if (err.__tqNoted) return;
     Object.defineProperty(err, '__tqNoted', { value: true });
     const msg = args.find((a) => typeof a === 'string');
     capture(err, null, { severity: 'warning', data: msg ? { log: cut(msg, 300) } : undefined });
@@ -761,14 +1186,34 @@ function refused(res, batch) {
   }).catch(() => {});
 }
 
-function enqueue(event) {
+/** Queues an event; one a running request holds (holdFor, its context) waits for the answer. */
+function enqueue(event, holdFor = null) {
   if (!cfg.url || !cfg.secret) {
     if (cfg.log && cfg.env !== 'test') cfg.log(`errorTracker: ${formatCode(event.code)} ${event.error && event.error.type}: ${event.error && event.error.message}`);
     return;
   }
-  queue.push({ event, at: Date.now() });
+  const item = { event, at: Date.now() };
+  if (holdFor) {
+    item.hold = true;
+    item.holdUntil = item.at + HOLD_MS;
+    holdFor.held = item;
+  }
+  queue.push(item);
   while (queue.length > MAX_QUEUE) spill(queue.shift().event);
   if (queue.length >= BATCH) flush().catch(() => {}); else schedule();
+}
+
+/** Up to BATCH queued items that may leave now (not held by a running request). */
+function takeBatch() {
+  const now = Date.now();
+  const batch = [];
+  for (let i = 0; i < queue.length && batch.length < BATCH;) {
+    const item = queue[i];
+    if (item.hold && now < item.holdUntil) { i += 1; continue; }
+    queue.splice(i, 1);
+    batch.push(item);
+  }
+  return batch;
 }
 
 function schedule() {
@@ -824,8 +1269,9 @@ async function enriched(events) {
 
 async function flush() {
   if (sending || !queue.length || !cfg.url || !cfg.secret) return;
+  const batch = takeBatch();
+  if (!batch.length) { schedule(); return; }
   sending = true;
-  const batch = queue.splice(0, BATCH);
   try {
     await enriched(batch.map((b) => b.event));
     const res = await collectorFetch('POST', '/v1/ingest', { events: batch.map((b) => b.event) });
@@ -889,8 +1335,8 @@ function _reset() {
 
 module.exports = {
   ALPHABET, CODE_RE, configure, newCode, formatCode, parseCode, readCode,
-  requestId, answer500, capture, reference, step, prismaSteps, wrapFetch, axiosSteps, noteLogged, installProcessHooks, currentRequest,
+  requestId, answer500, capture, reference, logged, step, prismaSteps, wrapFetch, axiosSteps, noteLogged, installProcessHooks, currentRequest,
   flush, collectorFetch, sign, verifySignature, issueTicket, verifyTicket,
   maskString, maskValue, maskHeaders, maskBody, fingerprintOf, frames,
-  _internals: { queue, cfg, als, secretName, validTckn, shrink, _reset },
+  _internals: { queue, cfg, als, secretName, validTckn, shrink, trimPrisma, _reset },
 };

@@ -439,6 +439,251 @@ describe('queue', () => {
   });
 });
 
+describe('logged errors and 5xx answers', () => {
+  const CODE = /^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/;
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  let printed;
+  let quiet;
+
+  function app() {
+    const a = express();
+    a.use(express.json());
+    a.use(tracker.requestId());
+    a.use(tracker.answer500());
+    a.get('/logged500', (req, res) => {
+      const err = new Error('save failed', { cause: new Error('db down') });
+      console.error('Saving failed:', err);
+      res.status(500).json({ error: 'server_error' });
+    });
+    a.get('/warned500', (req, res) => {
+      tracker.noteLogged(['Lookup failed', new Error('lookup')]);
+      res.status(500).json({ error: 'server_error' });
+    });
+    a.get('/warned-ok', (req, res) => {
+      tracker.noteLogged(['Lookup failed', new Error('lookup')]);
+      res.json({ ok: true });
+    });
+    a.get('/logged-message', (req, res) => {
+      res.status(502).json({ error: tracker.logged(new Error('upstream otp: 482913 refused')) });
+    });
+    a.get('/text503', (req, res) => res.status(503).send('Service down'));
+    a.get('/end500', (req, res) => { res.statusCode = 500; res.end(); });
+    a.get('/send500', (req, res) => res.status(500).type('application/json').send(JSON.stringify({ error: 'server_error' })));
+    a.get('/rpc500', (req, res) => res.status(500).type('application/json')
+      .send(JSON.stringify({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error' }, id: 1 })));
+    a.get('/rpc500-json', (req, res) => res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error' }, id: 2 }));
+    a.get('/rpc500-coded', (req, res) => {
+      const caseCode = tracker.capture(new Error('tool broke'), req, { status: 500 });
+      res.status(500).type('application/json')
+        .send(JSON.stringify({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error', data: { caseCode, requestId: req.id } }, id: null }));
+    });
+    return a;
+  }
+
+  // console.error is quiet here: the tracker wraps whatever console.error is
+  // when a request starts, so what it sees is still checked.
+  const quietConsole = () => {
+    printed = [];
+    quiet = console.error;
+    console.error = (...args) => { printed.push(args); };
+  };
+  const restoreConsole = () => { console.error = quiet; };
+
+  test('a 500 after a logged error files that error: its stack, its cause with its stack, and where the answer was sent', async () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    quietConsole();
+    try {
+      const res = await request(app()).get('/logged500');
+      await settle();
+      expect(res.status).toBe(500);
+      expect(res.body.caseCode).toMatch(CODE);
+      expect(printed).toHaveLength(1);
+      expect(tracker._internals.queue).toHaveLength(1);
+      const { event } = tracker._internals.queue[0];
+      expect(tracker.formatCode(event.code)).toBe(res.body.caseCode);
+      expect(event.severity).toBe('error');
+      expect(event.error.type).toBe('Error');
+      expect(event.error.message).toBe('save failed');
+      expect(event.error.stack).toMatch(/errorTracker\.test\.js/);
+      expect(event.error.cause[0].message).toBe('db down');
+      expect(event.error.cause[0].stack).toMatch(/errorTracker\.test\.js/);
+      expect(event.data.answered).toBe(500);
+      expect(event.data.answeredAt).toMatch(/errorTracker\.test\.js/);
+      expect(event.response).toMatchObject({ status: 500, body: { error: 'server_error' } });
+    } finally {
+      restoreConsole();
+    }
+  });
+
+  test('a logged warning that ends in a 500 keeps its one code and becomes the error', async () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    const res = await request(app()).get('/warned500');
+    await settle();
+    expect(tracker._internals.queue).toHaveLength(1);
+    const item = tracker._internals.queue[0];
+    expect(tracker.formatCode(item.event.code)).toBe(res.body.caseCode);
+    expect(item.event.severity).toBe('error');
+    expect(item.event.error.message).toBe('lookup');
+    expect(item.event.data).toMatchObject({ log: 'Lookup failed', answered: 500 });
+    expect(item.hold).toBe(false);
+  });
+
+  test('a warning of a request that answers 200 waits for the answer, then goes out once', async () => {
+    const c = await collector();
+    try {
+      tracker.configure({ service: 'sso', url: c.url, secret: SECRET });
+      const res = await request(app()).get('/warned-ok');
+      await settle();
+      expect(res.body).toEqual({ ok: true });
+      expect(tracker._internals.queue).toHaveLength(1);
+      expect(tracker._internals.queue[0].hold).toBe(false);
+      await tracker.flush();
+      expect(c.received).toHaveLength(1);
+      expect(c.received[0].body.events[0].severity).toBe('warning');
+    } finally {
+      c.server.close();
+    }
+  });
+
+  test('logged() keeps the error for the request and gives its masked message on one line', async () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    expect(tracker.logged(new Error('otp: 482913\n  failed'))).toBe('otp: [masked] failed');
+    expect(tracker.logged('sent to 05321234567')).toBe('sent to 0••••••••67');
+    expect(tracker.logged(undefined)).toBe('undefined');
+    expect(tracker.logged({ toString() { throw new Error('no'); } })).toBe('error');
+    const res = await request(app()).get('/logged-message');
+    await settle();
+    expect(res.body.error).toBe('upstream otp: [masked] refused');
+    expect(tracker._internals.queue).toHaveLength(1);
+    const { event } = tracker._internals.queue[0];
+    expect(event.error.type).toBe('Error');
+    expect(event.error.message).toBe('upstream otp: [masked] refused');
+    expect(event.data.answered).toBe(502);
+  });
+
+  test('a 5xx sent as text or with res.end gets an event when the answer is done', async () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    expect((await request(app()).get('/text503')).status).toBe(503);
+    expect((await request(app()).get('/end500')).status).toBe(500);
+    await settle();
+    const events = tracker._internals.queue.map((q) => q.event);
+    expect(events).toHaveLength(2);
+    expect(events[0]).toMatchObject({ error: { type: 'AnsweredWith5xx', message: 'HTTP 503' }, response: { status: 503, body: 'Service down' } });
+    expect(events[0].error.stack).toMatch(/errorTracker\.test\.js/);
+    expect(events[0].error.stack).not.toMatch(/errorTracker\.js/);
+    expect(events[1]).toMatchObject({ error: { type: 'AnsweredWith5xx', message: 'HTTP 500' }, response: { status: 500 } });
+  });
+
+  test('a JSON body sent with res.send gets its code; a JSON-RPC answer carries it in error.data only', async () => {
+    tracker.configure({ service: 'mcp', url: 'http://127.0.0.1:9', secret: SECRET });
+    const sent = await request(app()).get('/send500');
+    expect(sent.body.caseCode).toMatch(CODE);
+    expect(sent.body.requestId).toMatch(/^rq_/);
+    for (const path of ['/rpc500', '/rpc500-json']) {
+      const rpc = await request(app()).get(path);
+      expect(Object.keys(rpc.body).sort().join(',')).toBe('error,id,jsonrpc');
+      expect(rpc.body.error.data.caseCode).toMatch(CODE);
+      expect(rpc.body.error.data.requestId).toMatch(/^rq_/);
+      expect(rpc.body.error.code).toBe(-32603);
+    }
+    const coded = await request(app()).get('/rpc500-coded');
+    await settle();
+    const events = tracker._internals.queue.map((q) => q.event);
+    expect(events).toHaveLength(4);
+    expect(tracker.formatCode(events[3].code)).toBe(coded.body.error.data.caseCode);
+    expect(events[3].error.message).toBe('tool broke');
+  });
+
+  test('two requestId and answer500 on one request keep one context and file once', async () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    const a = express();
+    a.use(tracker.requestId());
+    a.use(tracker.answer500());
+    a.use(tracker.requestId());
+    a.use(tracker.answer500());
+    a.get('/x', (req, res) => { tracker.logged(new Error('inner')); res.status(500).json({ error: 'server_error' }); });
+    const res = await request(a).get('/x');
+    await settle();
+    expect(res.body.caseCode).toMatch(CODE);
+    expect(tracker._internals.queue).toHaveLength(1);
+    expect(tracker._internals.queue[0].event.error.message).toBe('inner');
+  });
+});
+
+describe('masking inside messages and stacks', () => {
+  const prismaDev = '\nInvalid `prisma.user.create()` invocation in\n/app/controllers/x.js:42:31\n\n  39 \n  40 async function f() {\n'
+    + '→ 42   await prisma.user.create({\n         data: {\n           otp: "482913",\n           recoveryCodes: ["ABCDE-12345"],\n'
+    + '           phone: "05321234567"\n         }\n       })\n\nUnique constraint failed on the fields: (`phone`)';
+  const prismaProd = '\nInvalid `prisma.user.update()` invocation:\n\n{\n  where: { id: "u1" },\n  data: {\n    otpp: "482913"\n    ~~~~\n  }\n}\n\n'
+    + 'Unknown argument `otpp`. Did you mean `otp`? Available options are marked with ?.';
+
+  test("Prisma's echoed arguments are dropped: the call, where it was made and the reason stay", () => {
+    expect(tracker.maskString(prismaDev)).toBe('Invalid `prisma.user.create()` invocation in /app/controllers/x.js:42:31: Unique constraint failed on the fields: (`phone`)');
+    expect(tracker.maskString(prismaProd)).toBe('Invalid `prisma.user.update()` invocation: Unknown argument `otpp`. Did you mean `otp`? Available options are marked with ?.');
+    const err = new Error(prismaDev);
+    err.name = 'PrismaClientKnownRequestError';
+    err.code = 'P2002';
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    tracker.capture(err);
+    const { event } = tracker._internals.queue[0];
+    const text = JSON.stringify(event);
+    for (const leak of ['482913', 'ABCDE-12345', '05321234567', '1234567']) expect(text).not.toContain(leak);
+    expect(event.error.code).toBe('P2002');
+    expect(event.error.stack).toMatch(/^PrismaClientKnownRequestError: /);
+    expect(event.error.stack).toMatch(/Unique constraint failed on the fields: \(`phone`\)\n {4}at /);
+  });
+
+  test('one-time, recovery and backup codes and hashes written in a message are masked', () => {
+    const cases = [
+      ['otp: 482913 did not match', 'otp: [masked] did not match'],
+      ['{"otp":"482913","code":"P2002","status":500}', '{"otp":"[masked]","code":"P2002","status":500}'],
+      ["{ recoveryCode: 'ABCDE-12345', phone: '05321234567' }", "{ recoveryCode: '[masked]', phone: '053••••••67' }"],
+      ['OTP 482913 expired', 'OTP [masked] expired'],
+      ['Recovery code ABCDE-FGHJK did not match', 'Recovery code [masked] did not match'],
+      ['backup codes: ABCDE-12345', 'backup codes: [masked]'],
+      ['Touchque kodunuz: 482913', 'Touchque kodunuz: [masked]'],
+      ['hash $2b$10$abcdefghijklmnopqrstuv kept as v2:' + 'ab'.repeat(32), 'hash [masked] kept as v2:[masked]'],
+      ['passwordHash: "$argon2id$v=19$m=65536"', 'passwordHash: "[masked]"'],
+      ['Key (phone)=(05321234567) already exists.', 'Key (phone)=([masked]) already exists.'],
+      ['postgres://app:hunter2@db:5432/app', 'postgres://app:[masked]@db:5432/app'],
+    ];
+    for (const [given, want] of cases) expect(tracker.maskString(given)).toBe(want);
+    for (const kept of ['OTP expired for user', 'recovery code mismatch', 'code: 500', 'code: ECONNRESET', 'token === undefined',
+      'Key (email)=(a@b.com) already exists.']) {
+      expect(tracker.maskString(kept)).toBe(kept);
+    }
+  });
+
+  test("phone numbers written without '+' are masked; codes, ids and times are not", () => {
+    expect(tracker.maskString('call 0532 123 45 67 now')).toBe('call 0••••••••67 now');
+    expect(tracker.maskString('to 05321234567')).toBe('to 0••••••••67');
+    expect(tracker.maskString('to 5321234567.')).toBe('to 5•••••••67.');
+    expect(tracker.maskString('to 905321234567')).toBe('to 9•••••••••67');
+    expect(tracker.maskString('to (0532) 123-45-67')).toBe('to 0••••••••67');
+    const kept = 'code 7K2-P9Q-XMA case K7P-2QX at 2026-12-10T08:18:00.000Z ms 1800000000000 id user_05321234567 rq_5321234567ab v5.19.0 port 5432 P2002';
+    expect(tracker.maskString(kept)).toBe(kept);
+  });
+
+  test("a stack's message is masked like any message, and its frames keep their paths", () => {
+    const stack = `Error: token ${'A'.repeat(44)} refused for 05321234567\n    at fn (/app/${'b'.repeat(45)}/x.js:1:2)\n    at /app/${'e'.repeat(32)}/y.js:3:4`;
+    expect(tracker.maskString(stack, 2000, { stack: true }))
+      .toBe(`Error: token [masked] refused for 0••••••••67\n    at fn (/app/${'b'.repeat(45)}/x.js:1:2)\n    at /app/${'e'.repeat(32)}/y.js:3:4`);
+  });
+
+  test("a cause's stack goes along, and an event too large drops cause stacks before its own stack", () => {
+    const big = `Error: x\n${'    at f (/app/a.js:1:1)\n'.repeat(1500)}`;
+    const event = {
+      v: 1, code: 'AAAAAAAAA', error: { type: 'Error', message: 'x', stack: big.slice(0, 8000), cause: [{ type: 'Error', message: 'y', stack: big }, { type: 'Error', message: 'z', stack: big }] },
+      data: { answered: 500, answeredAt: big },
+    };
+    const out = tracker._internals.shrink(JSON.parse(JSON.stringify(event)));
+    expect(out.truncated).toBe(true);
+    expect(out.error.stack).toBe(event.error.stack);
+    expect(out.error.cause).toEqual([{ type: 'Error', message: 'y' }, { type: 'Error', message: 'z' }]);
+    expect(out.data.answered).toBe(500);
+  });
+});
+
 describe('tickets and signatures', () => {
   test('a ticket round-trips and a changed one is refused', () => {
     tracker.configure({ secret: SECRET });

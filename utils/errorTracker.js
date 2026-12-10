@@ -561,17 +561,22 @@ function isError(value) {
 }
 
 /**
- * An Error logged while a request runs becomes its last logged error (the one
- * a 5xx answer files); the ones before it are kept by name for that event.
+ * An Error logged while a request or a job runs becomes its last logged error
+ * (the one a 5xx answer or a failed run files), with the line that logged it
+ * when that is known; the ones before it are kept by name for that event.
  */
-function remember(ctx, err) {
-  if (!ctx || !isError(err) || ctx.logged === err) return;
-  if (ctx.logged) {
-    ctx.earlier = (ctx.earlier || []).filter((e) => e !== err && e !== ctx.logged);
-    ctx.earlier.push(ctx.logged);
-    if (ctx.earlier.length > MAX_CAUSES) ctx.earlier.shift();
+function remember(ctx, err, line) {
+  if (!ctx || !isError(err)) return;
+  if (ctx.logged !== err) {
+    if (ctx.logged) {
+      ctx.earlier = (ctx.earlier || []).filter((e) => e !== err && e !== ctx.logged);
+      ctx.earlier.push(ctx.logged);
+      if (ctx.earlier.length > MAX_CAUSES) ctx.earlier.shift();
+    }
+    ctx.logged = err;
+    ctx.line = null;
   }
-  ctx.logged = err;
+  if (typeof line === 'string' && line.trim()) ctx.line = cut(line, 300);
 }
 
 function noteConsole(args) {
@@ -579,7 +584,17 @@ function noteConsole(args) {
     const ctx = als.getStore();
     if (!ctx) return;
     const err = args.find(isError);
-    if (err) remember(ctx, err);
+    if (err) {
+      remember(ctx, err, args.find((a) => typeof a === 'string'));
+      return;
+    }
+    // console.error('Sweep failed:', logged(err)): the line around what logged() gave.
+    const given = ctx.loggedText;
+    if (given && given.err === ctx.logged && args.some((a) => typeof a === 'string' && a.includes(given.text))) {
+      ctx.loggedText = null;
+      const line = args.find((a) => typeof a === 'string' && a !== given.text);
+      if (line) ctx.line = cut(line, 300);
+    }
   } catch { /* the line is still written */ }
 }
 
@@ -605,17 +620,20 @@ hookConsole();
 /**
  * For a log line that prints only an error's message:
  * console.error('Sweep failed:', errorTracker.logged(err)). Keeps err as the
- * current request's last logged error (a 500 that follows files its stack) and
- * returns its message on one masked line, never an HTTP client's config or the
- * arguments Prisma echoes. Never throws; a value that is not an Error gives its
- * masked String().
+ * current request's or job's last logged error (a 500 or a failed run that
+ * follows files its stack, and the line that printed it) and returns its
+ * message on one masked line, never an HTTP client's config or the arguments
+ * Prisma echoes. Never throws; a value that is not an Error gives its masked
+ * String().
  */
 function logged(err) {
   try {
     const ctx = als.getStore();
-    if (ctx && isError(err)) remember(ctx, err);
-    const text = isError(err) ? String(err.message || err.name || 'Error') : String(err);
-    return maskString(text, 1000).replace(/\s*[\r\n]+\s*/g, ' ');
+    const own = Boolean(ctx) && isError(err);
+    if (own) remember(ctx, err);
+    const text = maskString(isError(err) ? String(err.message || err.name || 'Error') : String(err), 1000).replace(/\s*[\r\n]+\s*/g, ' ');
+    if (own) ctx.loggedText = { err, text };
+    return text;
   } catch {
     return 'error';
   }
@@ -1013,6 +1031,7 @@ function capture(err, req, extra = {}) {
     }
     code = upgrade ? upgrade.event.code : newCode();
     if (r && !(severity === 'fatal' && r._tqCode)) { r._tqCode = code; r._tqSeverity = severity; }
+    if (ctx && ctx.job && !r && severity !== 'warning') ctx.captured = { err, code };
     const error = errorPart(err, extra);
     const request = r ? requestPart(r) : undefined;
     const fingerprint = fingerprintOf(cfg.service, error.type, request && request.route, error.stack, error.message);
@@ -1242,6 +1261,7 @@ function answeredWith(req, site, extra) {
   const err = ctx && ctx.logged;
   if (!err) return capture(site, req, extra);
   const data = { answered: extra.status };
+  if (ctx.line) data.log = ctx.line;
   const at = siteOf(site);
   if (at) data.answeredAt = at;
   const earlier = (ctx.earlier || []).filter((e) => e !== err);
@@ -1260,39 +1280,156 @@ function siteOf(err) {
  * Called by the logger for logger.error(…, err): a handled error, kept as a
  * warning, and the request's last logged error. While the request runs the
  * warning waits for its answer (HOLD_MS at most): a 5xx answer turns it into
- * that error under the same code.
+ * that error under the same code. In a job's run it is no warning of its own:
+ * the run is failed and files it once when it ends (trackJob).
  */
 function noteLogged(args) {
   try {
     const err = Array.isArray(args) ? args.find(isError) : null;
     if (!err) return;
+    const msg = args.find((a) => typeof a === 'string');
     const ctx = als.getStore();
-    if (ctx) remember(ctx, err);
+    if (ctx) remember(ctx, err, msg);
+    if (ctx && ctx.job) return;
     if (err.__tqNoted) return;
     Object.defineProperty(err, '__tqNoted', { value: true });
-    const msg = args.find((a) => typeof a === 'string');
     capture(err, null, { severity: 'warning', data: msg ? { log: cut(msg, 300) } : undefined });
   } catch { /* never throw */ }
 }
 
-/** uncaughtException / unhandledRejection: a fatal event, also written to stdout at once. */
-function installProcessHooks() {
+// ---------------------------------------------------------------- jobs
+
+/** A job's name as the collector takes it: a-z, 0-9 and . _ : -, 80 characters at most. */
+function jobName(name) {
+  return String(name || '').toLowerCase().replace(/[^a-z0-9._:-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'job';
+}
+
+/** This process's role (TQ_ROLE: all, web, worker) as the collector takes it; null when it is not set. */
+function workerRole() {
+  return String(process.env.TQ_ROLE || '').trim().toLowerCase().replace(/[^a-z0-9._:-]+/g, '-').slice(0, 40) || null;
+}
+
+/**
+ * A scheduled job, tracked: trackJob('sso:invite-email-sweep', { schedule:
+ * '17 * * * *' } or { everySec: 60 }, fn) → an async function for node-cron
+ * or a timer that runs fn and never throws. Each run has a context of its own
+ * (its steps: database queries, outgoing calls). An Error given to
+ * console.error, the logger or logged() during the run, or thrown by fn, makes
+ * the run a failure, filed once: the thrown error, else the last one logged,
+ * with the line that logged it, the others by name and data.job (an error fn
+ * captured itself is that failure). Then one 'jobrun' event says when the run
+ * started, how long it took, whether it worked and its failure's code.
+ */
+function trackJob(name, options, fn) {
+  if (typeof options === 'function' && fn === undefined) { fn = options; options = {}; }
+  const { schedule = null, everySec = null } = options || {};
+  const every = Number(everySec);
+  const job = {
+    name: jobName(name),
+    schedule: typeof schedule === 'string' && schedule.trim() && schedule.trim().length <= 40 ? schedule.trim() : null,
+    everySec: Number.isFinite(every) && every >= 1 && every <= 400 * 86400 ? Math.round(every) : null,
+  };
+  return async function trackedJob(...args) {
+    const ctx = { job: job.name, steps: [] };
+    const startedAt = Date.now();
+    let threw = false;
+    let thrown;
+    try {
+      hookConsole();
+      await als.run(ctx, () => fn(...args));
+    } catch (err) {
+      threw = true;
+      thrown = err;
+    }
+    try {
+      als.run(ctx, () => jobRun(job, ctx, startedAt, threw, thrown));
+    } catch { /* a run never throws */ }
+  };
+}
+
+/** A run that ended: its failure filed once (trackJob), then its 'jobrun' event. */
+function jobRun(job, ctx, startedAt, threw, thrown) {
+  const failed = threw || Boolean(ctx.logged) || Boolean(ctx.captured);
+  let errorCode = null;
+  if (failed) {
+    const err = threw ? thrown : ctx.logged;
+    if (ctx.captured && (!err || ctx.captured.err === err)) {
+      errorCode = ctx.captured.code;
+    } else {
+      const data = { job: job.name };
+      if (err === ctx.logged && ctx.line) data.log = ctx.line;
+      const others = [...(ctx.earlier || []), ctx.logged].filter((e) => e && e !== err).slice(-MAX_CAUSES);
+      if (others.length) data.alsoLogged = others.map((e) => ({ type: cut(e.name || 'Error', 100), message: maskString(e.message || '', 300) }));
+      errorCode = parseCode(capture(err, null, { severity: 'error', kind: 'server', owner: 'touchque', data }));
+    }
+  }
+  const finishedAt = Date.now();
+  enqueue({
+    v: 1,
+    kind: 'jobrun',
+    code: newCode(),
+    owner: 'touchque',
+    service: cfg.service,
+    release: cfg.release,
+    host: hostName(),
+    env: cfg.env,
+    occurredAt: new Date(finishedAt).toISOString(),
+    job: {
+      name: job.name,
+      schedule: job.schedule,
+      everySec: job.everySec,
+      startedAt: new Date(startedAt).toISOString(),
+      ms: Math.max(0, finishedAt - startedAt),
+      ok: !failed,
+      errorCode,
+      worker: workerRole(),
+    },
+  });
+}
+
+// ---------------------------------------------------------------- crashes
+
+// After a crash, a process that exits once the event is sent waits this long at most.
+const EXIT_AFTER_MS = 6000;
+let exitOnFatal = false;
+
+/**
+ * An exception nothing caught: a fatal event, also written to stdout at once,
+ * then everything is sent (flush()). exit: the process then ends with code 1,
+ * once that is done or after EXIT_AFTER_MS. → the shown code.
+ */
+function fatal(kind, reason, { exit = false } = {}) {
+  let code = null;
+  try {
+    const err = isError(reason) ? reason : new Error(String(reason));
+    // The process's own handlers log it next: that is not a second event.
+    try { if (!err.__tqNoted) Object.defineProperty(err, '__tqNoted', { value: true }); } catch { /* a frozen error */ }
+    code = capture(err, null, { severity: 'fatal', kind: 'crash', data: { kind } });
+    const item = queued(parseCode(code));
+    if (item) process.stdout.write(`${JSON.stringify({ tq_error_event: item.event })}\n`);
+  } catch { /* the process goes on to its own handling */ }
+  const sent = flush();
+  if (exit) {
+    const stop = () => { try { process.exit(1); } catch { /* already exiting */ } };
+    const timer = setTimeout(stop, EXIT_AFTER_MS);
+    sent.then(() => { clearTimeout(timer); stop(); });
+  }
+  return code;
+}
+
+/**
+ * uncaughtException / unhandledRejection: a fatal event with its code, sent
+ * at once (fatal()). { exit: true } is for a process with no crash handler of
+ * its own (the MCP server): it then ends with code 1 once the event is sent,
+ * as Node ends it without these hooks. Otherwise the process's own handlers
+ * decide what follows; they may await flush() before they exit.
+ */
+function installProcessHooks({ exit = false } = {}) {
+  if (exit) exitOnFatal = true;
   if (process.__tqHooks) return;
   Object.defineProperty(process, '__tqHooks', { value: true });
-  const onFatal = (kind) => (reason) => {
-    try {
-      const err = reason instanceof Error ? reason : new Error(String(reason));
-      // The process's own handlers log it next: that is not a second event.
-      if (!err.__tqNoted) Object.defineProperty(err, '__tqNoted', { value: true });
-      const code = capture(err, null, { severity: 'fatal', kind: 'crash', data: { kind } });
-      const last = queue.length ? queue[queue.length - 1].event : null;
-      if (last) process.stdout.write(`${JSON.stringify({ tq_error_event: last })}\n`);
-      flush().catch(() => {});
-      return code;
-    } catch { return null; }
-  };
-  process.on('uncaughtException', onFatal('uncaughtException'));
-  process.on('unhandledRejection', onFatal('unhandledRejection'));
+  process.on('uncaughtException', (reason) => fatal('uncaughtException', reason, { exit: exitOnFatal }));
+  process.on('unhandledRejection', (reason) => fatal('unhandledRejection', reason, { exit: exitOnFatal }));
 }
 
 // ---------------------------------------------------------------- sending
@@ -1528,7 +1665,8 @@ function _reset() {
 module.exports = {
   ALPHABET, CODE_RE, configure, newCode, formatCode, parseCode, readCode,
   requestId, answer500, capture, reference, logged, step, prismaSteps, wrapFetch, axiosSteps, noteLogged, installProcessHooks, currentRequest,
+  trackJob,
   flush, collectorFetch, sign, verifySignature, issueTicket, verifyTicket,
   maskString, maskValue, maskHeaders, maskBody, fingerprintOf, frames,
-  _internals: { queue, stubs, cfg, als, secretName, validTckn, shrink, trimPrisma, takeBatch, releaseStubs, _reset },
+  _internals: { queue, stubs, cfg, als, secretName, validTckn, shrink, trimPrisma, takeBatch, releaseStubs, fatal, _reset },
 };

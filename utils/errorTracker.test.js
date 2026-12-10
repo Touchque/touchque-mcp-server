@@ -641,6 +641,7 @@ describe('logged errors and 5xx answers', () => {
       expect(event.error.cause[0].message).toBe('db down');
       expect(event.error.cause[0].stack).toMatch(/errorTracker\.test\.js/);
       expect(event.data.answered).toBe(500);
+      expect(event.data.log).toBe('Saving failed:');
       expect(event.data.answeredAt).toMatch(/errorTracker\.test\.js/);
       expect(event.response).toMatchObject({ status: 500, body: { error: 'server_error' } });
     } finally {
@@ -740,6 +741,174 @@ describe('logged errors and 5xx answers', () => {
     expect(res.body.caseCode).toMatch(CODE);
     expect(tracker._internals.queue).toHaveLength(1);
     expect(tracker._internals.queue[0].event.error.message).toBe('inner');
+  });
+});
+
+describe('jobs', () => {
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+  const queued = () => tracker._internals.queue.map((q) => q.event);
+  let printed;
+  let quiet;
+  // console.error is quiet here: trackJob wraps whatever console.error is when a run starts.
+  const quietConsole = () => {
+    printed = [];
+    quiet = console.error;
+    console.error = (...args) => { printed.push(args); };
+  };
+  const restoreConsole = () => { console.error = quiet; };
+
+  test('a run that works sends one jobrun event: its name, schedule, start, time taken and ok', async () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    let given;
+    const run = tracker.trackJob('sso:invite-email-sweep', { schedule: '17 * * * *', everySec: 3600 }, async (arg) => {
+      given = arg;
+      await settle();
+    });
+    expect(await run('manual')).toBeUndefined();
+    expect(given).toBe('manual');
+    const events = queued();
+    expect(events).toHaveLength(1);
+    const [e] = events;
+    expect(e).toMatchObject({
+      v: 1, kind: 'jobrun', owner: 'touchque', service: 'sso',
+      job: { name: 'sso:invite-email-sweep', schedule: '17 * * * *', everySec: 3600, ok: true, errorCode: null, worker: null },
+    });
+    expect(e.code).toMatch(/^[A-HJ-NP-Z2-9]{9}$/);
+    expect(e.host).toBeTruthy();
+    expect(Date.parse(e.job.startedAt) <= Date.parse(e.occurredAt)).toBe(true);
+    expect(e.job.ms >= 0 && e.job.ms === Date.parse(e.occurredAt) - Date.parse(e.job.startedAt)).toBe(true);
+  });
+
+  test('an error logged during a run fails it: filed once with its stack and the line that logged it, and the run names its code', async () => {
+    tracker.configure({ service: 'auth', url: 'http://127.0.0.1:9', secret: SECRET });
+    quietConsole();
+    try {
+      const run = tracker.trackJob('auth:retention', { schedule: '30 3 * * *' }, async () => {
+        try {
+          await Promise.reject(new Error('cleanup failed', { cause: new Error('ECONNRESET') }));
+        } catch (err) {
+          console.error('Retention failed:', tracker.logged(err));
+        }
+      });
+      await run();
+    } finally {
+      restoreConsole();
+    }
+    expect(printed).toEqual([['Retention failed:', 'cleanup failed']]);
+    const events = queued();
+    expect(events.map((e) => e.kind)).toEqual(['server', 'jobrun']);
+    const [failure, jobrun] = events;
+    expect(failure).toMatchObject({
+      severity: 'error', owner: 'touchque', error: { type: 'Error', message: 'cleanup failed' }, data: { job: 'auth:retention', log: 'Retention failed:' },
+    });
+    expect(failure.error.stack).toMatch(/errorTracker\.test\.js/);
+    expect(failure.error.cause[0].message).toBe('ECONNRESET');
+    expect(failure.request).toBeUndefined();
+    expect(jobrun.job).toMatchObject({ name: 'auth:retention', schedule: '30 3 * * *', everySec: null, ok: false, errorCode: failure.code });
+  });
+
+  test('an error logged and then thrown is filed once; the logger makes no warning of its own in a job', async () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    const first = new Error('first try failed');
+    const err = new Error('sweep broke');
+    const run = tracker.trackJob('sso:directory-sync', { everySec: 60 }, async () => {
+      tracker.noteLogged(['Directory sync retry', first]);
+      tracker.noteLogged(['Directory sync failed', err]);
+      throw err;
+    });
+    await run();
+    const events = queued();
+    expect(events.map((e) => `${e.kind}/${e.severity || ''}`)).toEqual(['server/error', 'jobrun/']);
+    expect(events[0].error.message).toBe('sweep broke');
+    expect(events[0].data).toEqual({ job: 'sso:directory-sync', log: 'Directory sync failed', alsoLogged: [{ type: 'Error', message: 'first try failed' }] });
+    expect(events[1].job).toMatchObject({ everySec: 60, ok: false, errorCode: events[0].code });
+  });
+
+  test('an error the job captured itself is the failure; a thrown value that is no Error still fails the run', async () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    let own;
+    await tracker.trackJob('sso:module-lifecycle', {}, () => { own = tracker.capture(new Error('own capture')); })();
+    // eslint-disable-next-line no-throw-literal
+    await tracker.trackJob('SSO Mail Sweep!', () => { throw 'plain text'; })();
+    const events = queued();
+    expect(events.map((e) => e.kind)).toEqual(['server', 'jobrun', 'server', 'jobrun']);
+    expect(events[1].job).toMatchObject({ name: 'sso:module-lifecycle', ok: false, errorCode: tracker.parseCode(own) });
+    expect(events[2].error.message).toBe('plain text');
+    expect(events[3].job).toMatchObject({ name: 'sso-mail-sweep', schedule: null, everySec: null, ok: false, errorCode: events[2].code });
+  });
+
+  test('two runs at once keep their own errors, and a run started inside a request is not that request', async () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const run = tracker.trackJob('sso:overlap', {}, async (which) => {
+      if (which === 'a') await gate;
+      else tracker.logged(new Error(`run ${which} failed`));
+    });
+    const a = run('a');
+    const req = { method: 'POST', originalUrl: '/staff/jobs/run', headers: {} };
+    await tracker._internals.als.run({ req, steps: [] }, () => run('b'));
+    release();
+    await a;
+    const runs = queued().filter((e) => e.kind === 'jobrun');
+    expect(runs.map((e) => e.job.ok)).toEqual([false, true]);
+    const failure = queued().find((e) => e.kind === 'server');
+    expect(failure.error.message).toBe('run b failed');
+    expect(failure.request).toBeUndefined();
+    expect(req._tqCode).toBeUndefined();
+  });
+
+  test('the run names the role of the process that ran it', async () => {
+    tracker.configure({ service: 'auth', url: 'http://127.0.0.1:9', secret: SECRET });
+    const was = process.env.TQ_ROLE;
+    try {
+      process.env.TQ_ROLE = 'worker';
+      await tracker.trackJob('auth:a', {}, () => {})();
+      process.env.TQ_ROLE = 'api,ciam';
+      await tracker.trackJob('auth:b', {}, () => {})();
+    } finally {
+      if (was === undefined) delete process.env.TQ_ROLE; else process.env.TQ_ROLE = was;
+    }
+    expect(queued().map((e) => e.job.worker)).toEqual(['worker', 'api-ciam']);
+  });
+
+  test('without a collector a run still works and nothing is queued', async () => {
+    let ran = false;
+    await tracker.trackJob('sso:quiet', {}, () => { ran = true; })();
+    expect(ran).toBe(true);
+    expect(tracker._internals.queue).toHaveLength(0);
+  });
+});
+
+describe('crashes', () => {
+  test('a crash is sent before a process that exits on it may exit', async () => {
+    const c = await collector();
+    const exits = [];
+    const realExit = process.exit;
+    const write = process.stdout.write;
+    const written = [];
+    process.stdout.write = (chunk, ...rest) => {
+      if (String(chunk).includes('tq_error_event')) { written.push(String(chunk)); return true; }
+      return write.call(process.stdout, chunk, ...rest);
+    };
+    process.exit = (n) => { exits.push({ n, received: c.received.length }); };
+    try {
+      tracker.configure({ service: 'mcp', url: c.url, secret: SECRET });
+      const shown = tracker._internals.fatal('uncaughtException', new Error('crashed'), { exit: true });
+      for (let i = 0; i < 100 && !exits.length; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(exits).toEqual([{ n: 1, received: 1 }]);
+      const ev = c.received[0].body.events[0];
+      expect(ev).toMatchObject({ code: tracker.parseCode(shown), severity: 'fatal', kind: 'crash', data: { kind: 'uncaughtException' } });
+      expect(JSON.parse(written[0]).tq_error_event.code).toBe(ev.code);
+      const before = exits.length;
+      tracker._internals.fatal('unhandledRejection', 'not an Error');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(exits).toHaveLength(before);
+    } finally {
+      process.exit = realExit;
+      process.stdout.write = write;
+      c.server.close();
+    }
   });
 });
 

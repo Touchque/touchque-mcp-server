@@ -439,6 +439,122 @@ describe('queue', () => {
   });
 });
 
+describe('bursts and stubs', () => {
+  const T = 1800000000000; // the start of a minute
+  const at = (ms, fn) => {
+    const realNow = Date.now;
+    Date.now = () => ms;
+    try { return fn(); } finally { Date.now = realNow; }
+  };
+  const queued = () => tracker._internals.queue.map((q) => q.event);
+  const stubsQueued = () => queued().filter((e) => e.kind === 'stubs');
+
+  test("a burst's left-out codes go in one stub per error, organisation and minute, once that minute is over", () => {
+    tracker.configure({ service: 'auth', url: 'http://127.0.0.1:9', secret: SECRET });
+    const actor = { type: 'member', userId: 'u1', orgId: 'org-a', role: 'admin' };
+    const shown = at(T + 1000, () => Array.from({ length: 40 }, () => tracker.capture(new Error('same 42'), null, { actor })));
+    expect(new Set(shown).size).toBe(40);
+    const events = queued();
+    expect(events).toHaveLength(30);
+    for (const e of events) expect(e.suppressed).toBeUndefined();
+    at(T + 59000, () => tracker._internals.releaseStubs(false));
+    at(T + 61999, () => tracker._internals.releaseStubs(false));
+    expect(stubsQueued()).toHaveLength(0);
+    at(T + 62000, () => tracker._internals.releaseStubs(false));
+    const stubs = stubsQueued();
+    expect(stubs).toHaveLength(1);
+    const [stub] = stubs;
+    expect(stub).toMatchObject({
+      v: 1, kind: 'stubs', service: 'auth', severity: 'error', fingerprint: events[0].fingerprint, occurredAt: new Date(T).toISOString(),
+      suppressed: 10, actor: { orgId: 'org-a' }, error: { type: 'Error', message: 'same 42' },
+    });
+    expect(Object.keys(stub.actor)).toEqual(['orgId']);
+    expect(stub.droppedCodes).toEqual(shown.slice(30).map((c) => tracker.parseCode(c)));
+    expect(stub.code).toMatch(/^[A-HJ-NP-Z2-9]{9}$/);
+    expect(stub.droppedCodes).not.toContain(stub.code);
+    expect(stub.host).toBeTruthy();
+    expect(tracker._internals.stubs.size).toBe(0);
+  });
+
+  test('an organisation past the allowance of organisations still gets a stub that names it, and only it', () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    at(T, () => {
+      for (let i = 0; i < 10; i += 1) tracker.capture(new Error('made up'), null, { actor: { type: 'anonymous', orgId: `org-${i}` } });
+      for (let i = 0; i < 31; i += 1) tracker.capture(new Error('made up'), null, { actor: { type: 'member', userId: 'u9', orgId: 'org-late' } });
+      tracker.capture(new Error('made up'), null, { actor: { type: 'api_key', workspaceId: 'ws-1', apiKeyId: 'k1' } });
+      tracker.capture(new Error('made up'), null, { actor: { type: 'api_key', orgId: 'org-both', workspaceId: 'ws-2' } });
+      tracker.capture(new Error('made up'));
+    });
+    at(T + 62000, () => tracker._internals.releaseStubs(false));
+    const byScope = Object.fromEntries(stubsQueued().map((s) => [JSON.stringify(s.actor || null), s.suppressed]));
+    expect(byScope).toEqual({ '{"orgId":"org-late"}': 1, '{"workspaceId":"ws-1"}': 1, '{"orgId":"org-both","workspaceId":"ws-2"}': 1, null: 1 });
+  });
+
+  test('a stub lists 1,000 codes at most, then only counts them, and stays far under the event cap', () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    at(T, () => { for (let i = 0; i < 1035; i += 1) tracker.capture(new Error('loop')); });
+    at(T + 62000, () => tracker._internals.releaseStubs(false));
+    const [stub] = stubsQueued();
+    expect(stub.droppedCodes).toHaveLength(1000);
+    expect(stub.suppressed).toBe(1005);
+    expect(JSON.stringify(stub).length).toBeLessThanOrEqual(16 * 1024);
+  });
+
+  test('past 1,000 stubs held at once, a code counts with the stub of its error that names no one', () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    at(T, () => {
+      for (let i = 0; i < 31; i += 1) tracker.capture(new Error('flood'));
+      for (let i = 0; i < 1010; i += 1) tracker.capture(new Error('flood'), null, { actor: { type: 'anonymous', orgId: `org-${i}` } });
+    });
+    expect(tracker._internals.stubs.size).toBe(1000);
+    at(T + 62000, () => tracker._internals.releaseStubs(false));
+    expect(stubsQueued().find((s) => !s.actor).suppressed).toBe(2);
+  });
+
+  test('a stub waits for room in the queue rather than push an event out', () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    at(T, () => { for (let i = 0; i < 31; i += 1) tracker.capture(new Error('busy')); });
+    const queue = tracker._internals.queue;
+    const filler = queue[0];
+    while (queue.length < 500) queue.push({ ...filler, event: { ...filler.event, code: tracker.newCode() } });
+    at(T + 62000, () => tracker._internals.releaseStubs(false));
+    expect(stubsQueued()).toHaveLength(0);
+    expect(queue).toHaveLength(500);
+    queue.splice(0, 100);
+    at(T + 62000, () => tracker._internals.releaseStubs(false));
+    expect(stubsQueued()).toHaveLength(1);
+  });
+
+  test("flush sends the current minute's stub with the events, which carry no count of their own", async () => {
+    const c = await collector();
+    try {
+      tracker.configure({ service: 'sso', url: c.url, secret: SECRET });
+      at(Date.now(), () => { for (let i = 0; i < 35; i += 1) tracker.capture(new Error('shutting down')); });
+      await tracker.flush();
+      const sent = c.received.flatMap((r) => r.body.events);
+      expect(sent.filter((e) => e.kind === 'server')).toHaveLength(30);
+      expect(sent.filter((e) => e.kind === 'stubs').map((e) => e.suppressed)).toEqual([5]);
+      expect(sent.filter((e) => e.suppressed !== undefined && e.kind !== 'stubs')).toHaveLength(0);
+      expect(tracker._internals.stubs.size).toBe(0);
+      expect(tracker._internals.queue).toHaveLength(0);
+    } finally {
+      c.server.close();
+    }
+  });
+
+  test("a batch stays under the collector's body limit, and one larger event still goes alone", () => {
+    const queue = tracker._internals.queue;
+    for (let i = 0; i < 50; i += 1) queue.push({ event: { v: 1, code: tracker.newCode(), pad: 'a'.repeat(20000) }, at: Date.now() });
+    expect(tracker._internals.takeBatch()).toHaveLength(24);
+    expect(queue).toHaveLength(26);
+    queue.length = 0;
+    queue.push({ event: { v: 1, code: tracker.newCode(), pad: 'a'.repeat(600000) }, at: Date.now() });
+    queue.push({ event: { v: 1, code: tracker.newCode() }, at: Date.now() });
+    expect(tracker._internals.takeBatch()).toHaveLength(1);
+    expect(queue).toHaveLength(1);
+  });
+});
+
 describe('logged errors and 5xx answers', () => {
   const CODE = /^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/;
   const settle = () => new Promise((resolve) => setTimeout(resolve, 20));

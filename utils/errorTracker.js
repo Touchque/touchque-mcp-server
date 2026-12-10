@@ -18,6 +18,12 @@
 // filed under the request's code with its own stack, its causes and the place
 // that answered, instead of a stand-in pointing at the answer.
 //
+// A burst of one error sends at most PER_FINGERPRINT_PER_MINUTE events a
+// minute for each organisation or workspace. The codes of the rest still
+// open: they go to the collector in one small 'stubs' event per error,
+// organisation or workspace, and minute, soon after that minute ends (and at
+// once on flush(), before the process stops).
+//
 // This file is byte-identical in touchque-sso-backend, touchque-authenticator-
 // backend, touchque-dashboard-backend and touchque-mcp-server: change it in
 // all four (utils/errorTracker.sync.test.js compares the hash).
@@ -63,6 +69,19 @@ const TICKET_TTL_SEC = 12 * 60 * 60;
 const HOLD_MS = 15000;
 const MAX_CAUSES = 3;
 const CAUSE_STACK = 2000;
+// The codes a burst left without an event go out as one 'stubs' event per
+// fingerprint, organisation or workspace, and minute: at most MAX_STUB_CODES
+// codes listed in one (past them only the count), at most MAX_STUBS stubs and
+// MAX_HELD_CODES codes held at once, and a stub leaves STUB_GRACE_MS after its
+// minute is over. The same numbers as the engine's tracker.
+const MAX_STUB_CODES = 1000;
+const MAX_STUBS = 1000;
+const MAX_HELD_CODES = 20000;
+const STUB_GRACE_MS = 2000;
+// One batch to the collector stays under its 512 KB body limit.
+const MAX_BATCH_BYTES = 480 * 1024;
+// flush() sends batch after batch for at most this long.
+const FLUSH_ALL_MS = 4000;
 
 const als = new AsyncLocalStorage();
 const nativeFetch = typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null;
@@ -813,8 +832,8 @@ const recent = new Map();
 // burst does not drop another's. Past SCOPES_PER_FINGERPRINT organisations of
 // one fingerprint in a minute, the next ones count with the events that name
 // none, so requests naming made-up organisations cannot multiply the
-// allowance. The rest still get a code, and the first event of the next
-// minute says how many were left out.
+// allowance. The rest still get a code, which that minute's 'stubs' event
+// lists (holdDropped). → { drop, minute }
 function throttled(fingerprint, actor) {
   const minute = Math.floor(Date.now() / 60000);
   let scope = (actor && (actor.orgId || actor.workspaceId)) || '-';
@@ -828,17 +847,119 @@ function throttled(fingerprint, actor) {
     }
   }
   const key = `${fingerprint}|${scope}`;
-  let entry = recent.get(key);
+  const entry = recent.get(key);
   if (!entry || entry.minute !== minute) {
-    const carried = entry ? entry.suppressed : 0;
     if (recent.size >= 5000) recent.clear();
-    entry = { minute, count: 1, suppressed: 0 };
-    recent.set(key, entry);
-    return { drop: false, suppressed: carried };
+    recent.set(key, { minute, count: 1 });
+    return { drop: false, minute };
   }
   entry.count += 1;
-  if (entry.count > PER_FINGERPRINT_PER_MINUTE) { entry.suppressed += 1; return { drop: true, suppressed: 0 }; }
-  return { drop: false, suppressed: 0 };
+  return { drop: entry.count > PER_FINGERPRINT_PER_MINUTE, minute };
+}
+
+// ---------------------------------------------------------------- stubs
+
+// The codes the throttle left without an event, by minute, fingerprint and
+// the organisation or workspace the event named: its own, not the throttle's
+// shared count, so an organisation past SCOPES_PER_FINGERPRINT still gets a
+// stub that names it and can open those codes.
+const stubs = new Map();
+let heldCodes = 0;
+let stubTimer = null;
+const SEVERITY_RANK = { warning: 1, error: 2, fatal: 3 };
+
+/** The organisation and workspace an event names, without the rest of its actor (never a user); null for none. */
+function stubScope(actor) {
+  if (!actor || typeof actor !== 'object') return null;
+  const scope = {};
+  for (const k of ['orgId', 'workspaceId']) {
+    const v = actor[k];
+    if ((typeof v === 'string' && v) || (typeof v === 'number' && Number.isSafeInteger(v))) scope[k] = cut(String(v), 128);
+  }
+  return Object.keys(scope).length ? scope : null;
+}
+
+/**
+ * Keeps the code of an event the throttle left out, for its minute's stub:
+ * one per fingerprint, organisation or workspace (the event's own) and
+ * minute. describe() gives a new stub its owner, product and error. When
+ * MAX_STUBS are held, the code counts with this error's stub of that minute
+ * that names no one, if there is one. Only while events are sent; never throws.
+ */
+function holdDropped(code, fingerprint, minute, actor, severity, describe) {
+  try {
+    if (!active()) return;
+    const scope = stubScope(actor);
+    const key = `${minute}|${fingerprint}|${scope ? `${scope.orgId || ''}|${scope.workspaceId || ''}` : '-'}`;
+    let stub = stubs.get(key);
+    if (!stub) {
+      if (stubs.size >= MAX_STUBS) releaseStubs(false);
+      if (stubs.size >= MAX_STUBS) {
+        stub = stubs.get(`${minute}|${fingerprint}|-`);
+        if (!stub) return;
+      } else {
+        const d = describe();
+        stub = { minute, fingerprint, scope, owner: d.owner, product: d.product, severity, error: d.error, codes: [], suppressed: 0 };
+        stubs.set(key, stub);
+        scheduleStubs();
+      }
+    }
+    if ((SEVERITY_RANK[severity] || 0) > (SEVERITY_RANK[stub.severity] || 0)) stub.severity = severity;
+    stub.suppressed += 1;
+    if (stub.codes.length < MAX_STUB_CODES && heldCodes < MAX_HELD_CODES) {
+      stub.codes.push(code);
+      heldCodes += 1;
+    }
+  } catch { /* the code was still given */ }
+}
+
+/** A held stub as its 'stubs' event (under 16 KB: 1,000 codes, a 500-character message). */
+function stubEvent(stub) {
+  return {
+    v: 1,
+    kind: 'stubs',
+    code: newCode(),
+    owner: stub.owner,
+    product: stub.product,
+    service: cfg.service,
+    release: cfg.release,
+    host: os.hostname(),
+    env: cfg.env,
+    severity: stub.severity,
+    occurredAt: new Date(stub.minute * 60000).toISOString(),
+    fingerprint: stub.fingerprint,
+    droppedCodes: stub.codes,
+    suppressed: stub.suppressed,
+    actor: stub.scope || undefined,
+    error: stub.error,
+  };
+}
+
+/**
+ * Queues the stub of every minute that ended STUB_GRACE_MS ago or more, while
+ * the queue has room (a stub waits rather than push an event out). all: every
+ * stub now, the current minute's too, whatever the queue holds (flush()).
+ */
+function releaseStubs(all) {
+  const now = Date.now();
+  for (const [key, stub] of stubs) {
+    if (!all && (stub.minute + 1) * 60000 + STUB_GRACE_MS > now) continue;
+    if (!all && queue.length >= MAX_QUEUE) break;
+    stubs.delete(key);
+    heldCodes -= stub.codes.length;
+    enqueue(stubEvent(stub));
+  }
+  if (!stubs.size && stubTimer) { clearTimeout(stubTimer); stubTimer = null; }
+}
+
+function scheduleStubs() {
+  if (stubTimer || !stubs.size) return;
+  stubTimer = setTimeout(() => {
+    stubTimer = null;
+    try { releaseStubs(false); } catch { /* the next minute tries again */ }
+    scheduleStubs();
+  }, 60000 - (Date.now() % 60000) + STUB_GRACE_MS);
+  if (stubTimer.unref) stubTimer.unref();
 }
 
 /** 'touchque' when the caller or resolveOwner says so; the collector decides the rest. */
@@ -889,7 +1010,12 @@ function capture(err, req, extra = {}) {
     const fingerprint = fingerprintOf(cfg.service, error.type, request && request.route, error.stack, error.message);
     const actor = extra.actor || (r && cfg.resolveActor ? safe(() => cfg.resolveActor(r)) : null) || undefined;
     const gate = upgrade ? { drop: false } : throttled(fingerprint, actor);
-    if (gate.drop) return formatCode(code);
+    if (gate.drop) {
+      holdDropped(code, fingerprint, gate.minute, actor, severity, () => ({
+        owner: ownerOf(extra.owner, r), product: productOf(extra.product, r), error: { type: error.type, message: cut(error.message, 500) },
+      }));
+      return formatCode(code);
+    }
     const steps = (rctx && rctx.steps) || (ctx && ctx.steps) || [];
     const data = { ...(upgrade && upgrade.event.data), ...(warned ? { warningCode: formatCode(warned) } : {}), ...extra.data };
     const event = shrink({
@@ -911,7 +1037,6 @@ function capture(err, req, extra = {}) {
       actor,
       steps: steps.length ? steps.slice(-MAX_STEPS) : undefined,
       data: Object.keys(data).length ? maskValue(data) : undefined,
-      suppressed: gate.suppressed || undefined,
     });
     if (upgrade) {
       upgrade.event = event;
@@ -952,7 +1077,12 @@ function reference(req, what = {}) {
     const fingerprint = fingerprintOf(cfg.service, error.type, request && request.route, null, error.code || error.message);
     const actor = what.actor || (r && cfg.resolveActor ? safe(() => cfg.resolveActor(r)) : null) || undefined;
     const gate = throttled(fingerprint, actor);
-    if (gate.drop) return formatCode(code);
+    if (gate.drop) {
+      holdDropped(code, fingerprint, gate.minute, actor, 'warning', () => ({
+        owner: ownerOf(what.owner, r), product: productOf(what.product, r), error: { type: error.type, message: cut(error.message, 500) },
+      }));
+      return formatCode(code);
+    }
     const steps = (r && r._tq && r._tq.steps) || (ctx && ctx.steps) || [];
     enqueue(shrink({
       v: 1,
@@ -973,7 +1103,6 @@ function reference(req, what = {}) {
       actor,
       steps: steps.length ? steps.slice(-MAX_STEPS) : undefined,
       data: what.data ? maskValue(what.data) : undefined,
-      suppressed: gate.suppressed || undefined,
     }));
   } catch (e) {
     try { if (cfg.log) cfg.log('errorTracker: reference failed', e && e.message); } catch { /* never throw */ }
@@ -1162,10 +1291,17 @@ function installProcessHooks() {
 
 const queue = [];
 let timer = null;
-let sending = false;
+let draining = null;
+// _reset() starts a new generation: a send still going from before puts nothing back.
+let generation = 0;
 let backoff = 0;
 let refusedWarnedAt = 0;
 const REFUSED_WARN_MS = 10 * 60 * 1000;
+
+/** Whether events are sent: a collector address and a way to sign. */
+function active() {
+  return Boolean(cfg.url && cfg.secret);
+}
 
 function spill(event) {
   try { process.stdout.write(`${JSON.stringify({ tq_error_event: event })}\n`); } catch { /* nothing left */ }
@@ -1188,8 +1324,8 @@ function refused(res, batch) {
 
 /** Queues an event; one a running request holds (holdFor, its context) waits for the answer. */
 function enqueue(event, holdFor = null) {
-  if (!cfg.url || !cfg.secret) {
-    if (cfg.log && cfg.env !== 'test') cfg.log(`errorTracker: ${formatCode(event.code)} ${event.error && event.error.type}: ${event.error && event.error.message}`);
+  if (!active()) {
+    if (cfg.log && cfg.env !== 'test' && event.kind !== 'stubs' && event.kind !== 'jobrun') cfg.log(`errorTracker: ${formatCode(event.code)} ${event.error && event.error.type}: ${event.error && event.error.message}`);
     return;
   }
   const item = { event, at: Date.now() };
@@ -1200,25 +1336,32 @@ function enqueue(event, holdFor = null) {
   }
   queue.push(item);
   while (queue.length > MAX_QUEUE) spill(queue.shift().event);
-  if (queue.length >= BATCH) flush().catch(() => {}); else schedule();
+  if (queue.length >= BATCH) drain().catch(() => {}); else schedule();
 }
 
-/** Up to BATCH queued items that may leave now (not held by a running request). */
+/**
+ * The queued items that may leave now (not held by a running request), in
+ * order: BATCH at most, and MAX_BATCH_BYTES at most unless one alone is more.
+ */
 function takeBatch() {
   const now = Date.now();
   const batch = [];
+  let bytes = 0;
   for (let i = 0; i < queue.length && batch.length < BATCH;) {
     const item = queue[i];
     if (item.hold && now < item.holdUntil) { i += 1; continue; }
+    const size = Buffer.byteLength(safe(() => JSON.stringify(item.event), '') || '') + 1;
+    if (batch.length && bytes + size > MAX_BATCH_BYTES) break;
     queue.splice(i, 1);
     batch.push(item);
+    bytes += size;
   }
   return batch;
 }
 
 function schedule() {
   if (timer) return;
-  timer = setTimeout(() => { timer = null; flush().catch(() => {}); }, backoff || FLUSH_MS);
+  timer = setTimeout(() => { timer = null; drain().catch(() => {}); }, backoff || FLUSH_MS);
   if (timer.unref) timer.unref();
 }
 
@@ -1267,28 +1410,65 @@ async function enriched(events) {
   }
 }
 
-async function flush() {
-  if (sending || !queue.length || !cfg.url || !cfg.secret) return;
-  const batch = takeBatch();
-  if (!batch.length) { schedule(); return; }
-  sending = true;
+/** One batch to the collector. → true when it left (stored or refused), false when it waits for a later try. */
+async function sendBatch(batch) {
+  const gen = generation;
   try {
     await enriched(batch.map((b) => b.event));
     const res = await collectorFetch('POST', '/v1/ingest', { events: batch.map((b) => b.event) });
     if (!res.ok && res.status >= 500) throw new Error(`collector answered ${res.status}`);
     if (!res.ok) refused(res, batch);
     backoff = 0;
+    return true;
   } catch {
+    if (gen !== generation) return false;
     const now = Date.now();
     const keep = [];
     for (const b of batch) { if (now - b.at >= GIVE_UP_MS) spill(b.event); else keep.push(b); }
     queue.unshift(...keep);
     while (queue.length > MAX_QUEUE) spill(queue.shift().event);
     backoff = Math.min(MAX_BACKOFF_MS, backoff ? backoff * 2 : 1000);
-  } finally {
-    sending = false;
-    if (queue.length) schedule();
+    return false;
   }
+}
+
+async function drainLoop(until) {
+  const gen = generation;
+  try {
+    while (gen === generation && active() && Date.now() < until) {
+      releaseStubs(false);
+      const batch = queue.length ? takeBatch() : [];
+      if (!batch.length || !(await sendBatch(batch))) break;
+    }
+  } finally {
+    draining = null;
+    if (queue.length && active()) schedule();
+  }
+}
+
+/**
+ * Sends what may leave now, batch after batch, until the queue is empty, a
+ * send fails or `until` has passed; one drain at a time (a call while one
+ * runs gets that one).
+ */
+function drain(until = Date.now() + FLUSH_ALL_MS) {
+  if (!draining) draining = Promise.resolve().then(() => drainLoop(until));
+  return draining;
+}
+
+/**
+ * Sends everything now: every held stub (the current minute's too) and the
+ * queue, batch after batch, after a send already going. For a process that
+ * stops (it may exit once this resolves) and for tests. Resolves within about
+ * FLUSH_ALL_MS plus one call to the collector; never rejects.
+ */
+async function flush() {
+  try {
+    const until = Date.now() + FLUSH_ALL_MS;
+    releaseStubs(true);
+    while (draining && Date.now() < until) await draining;
+    await drain(until);
+  } catch { /* never throws */ }
 }
 
 // ---------------------------------------------------------------- browser tickets
@@ -1327,10 +1507,14 @@ function configure(options = {}) {
 }
 
 function _reset() {
+  generation += 1;
   queue.length = 0;
   recent.clear();
+  stubs.clear();
+  heldCodes = 0;
   backoff = 0;
   if (timer) { clearTimeout(timer); timer = null; }
+  if (stubTimer) { clearTimeout(stubTimer); stubTimer = null; }
 }
 
 module.exports = {
@@ -1338,5 +1522,5 @@ module.exports = {
   requestId, answer500, capture, reference, logged, step, prismaSteps, wrapFetch, axiosSteps, noteLogged, installProcessHooks, currentRequest,
   flush, collectorFetch, sign, verifySignature, issueTicket, verifyTicket,
   maskString, maskValue, maskHeaders, maskBody, fingerprintOf, frames,
-  _internals: { queue, cfg, als, secretName, validTckn, shrink, trimPrisma, _reset },
+  _internals: { queue, stubs, cfg, als, secretName, validTckn, shrink, trimPrisma, takeBatch, releaseStubs, _reset },
 };

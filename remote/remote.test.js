@@ -962,7 +962,7 @@ test("a DPoP proof is refused with 503 while the shared replay cache is down", a
   }
 });
 
-test("probes, the internal token on the JWKS call, and a graceful stop", async () => {
+test("probes, the internal token on the JWKS call, and a graceful stop", async (t) => {
   const seen = [];
   const jwks = http.createServer((req, res) => {
     seen.push(req.headers["x-tq-internal-token"]);
@@ -995,7 +995,13 @@ test("probes, the internal token on the JWKS call, and a graceful stop", async (
     assert.equal((await fetch(`${base}/mcp-health`)).status, 200);
     assert.equal(seen[0], "t".repeat(43));
 
-    // SIGTERM with a request in flight: not ready at once and still serving; once it ends, exit 0.
+    // SIGTERM with a request in flight: not ready at once and still serving; once it ends, the
+    // error events still queued are sent, then exit 0.
+    const errorTracker = require("../utils/errorTracker");
+    const flush = errorTracker.flush;
+    let flushedBeforeExit = null;
+    errorTracker.flush = async () => { flushedBeforeExit = exited === null; };
+    t.after(() => { errorTracker.flush = flush; });
     app.locals.state.inFlight = 1;
     handlers.SIGTERM();
     const draining = await fetch(`${base}/mcp-health`);
@@ -1006,6 +1012,7 @@ test("probes, the internal token on the JWKS call, and a graceful stop", async (
     app.locals.state.inFlight = 0;
     for (let i = 0; i < 200 && exited === null; i += 1) await new Promise((r) => setTimeout(r, 10));
     assert.equal(exited, 0);
+    assert.equal(flushedBeforeExit, true);
   } finally {
     server.close();
     jwks.close();

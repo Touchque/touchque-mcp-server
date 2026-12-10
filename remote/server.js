@@ -224,8 +224,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /**
  * Listens, and stops gracefully on SIGTERM / SIGINT: not ready at once, the
  * requests in flight get config.shutdownGraceMs, then the server and the
- * replay cache close and the process exits 0. A second signal exits 1. An
- * uncaught exception or rejection exits 1 once its crash event is sent.
+ * replay cache close, the error events still queued are sent and the process
+ * exits 0. A second signal exits 1. An uncaught exception or rejection exits 1
+ * once its crash event is sent.
  */
 function serve(config = loadConfig(), { exit = (code) => process.exit(code), on = (signal, fn) => process.on(signal, fn), log = console, pollMs = 100, onListening = () => {} } = {}) {
   // Nothing else here handles a crash: the process ends once its crash event is sent, and a clean one is started.
@@ -256,6 +257,8 @@ function serve(config = loadConfig(), { exit = (code) => process.exit(code), on 
       setTimeout(() => { server.closeAllConnections?.(); resolve(); }, 5000).unref();
     });
     await Promise.race([verify.close().catch(() => {}), sleep(5000)]);
+    // The queued events and this minute's burst stubs; flush() takes a few seconds at most and never rejects.
+    await errorTracker.flush();
     log.error("stopped");
     exit(0);
   }

@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node remote/server.js",
     "start:stdio": "node index.js",
-    "test": "node --test index.test.js remote/remote.test.js remote/errors.test.js utils/errorTracker.test.js utils/errorTracker.sync.test.js",
+    "test": "node --test index.test.js remote/remote.test.js remote/errors.test.js remote/loggedErrors.test.js utils/errorTracker.test.js utils/errorTracker.sync.test.js",
     "sync:features": "node scripts/sync-features.js",
     "pack:mcpb": "node scripts/pack-mcpb.js"
   },

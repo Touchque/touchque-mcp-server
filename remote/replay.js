@@ -10,6 +10,7 @@
 
 const crypto = require("crypto");
 const { rideOutReconnects, KEEPALIVE_MS } = require("./redisReconnect");
+const errorTracker = require("../utils/errorTracker");
 
 const PREFIX = "mcp:dpop:";
 
@@ -50,7 +51,7 @@ function redisCache(url, { Redis = require("ioredis"), log = console } = {}) {
   let lastError = 0;
   client.on("error", (err) => {
     // At most one line every 30 s while it stays down.
-    if (Date.now() - lastError > 30000) log.error(`Redis (DPoP replay cache): ${err.message}`);
+    if (Date.now() - lastError > 30000) log.error(`Redis (DPoP replay cache): ${errorTracker.logged(err)}`);
     lastError = Date.now();
   });
   return {
@@ -62,7 +63,7 @@ function redisCache(url, { Redis = require("ioredis"), log = console } = {}) {
       try {
         answer = await client.set(key, "1", "EX", ttlSec, "NX");
       } catch (err) {
-        log.error(`DPoP replay check refused, Redis unavailable: ${err.message}`);
+        log.error(`DPoP replay check refused, Redis unavailable: ${errorTracker.logged(err)}`);
         throw new ReplayUnavailable();
       }
       return answer === "OK";

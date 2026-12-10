@@ -195,7 +195,7 @@ function createApp(config = loadConfig(), { verify = null } = {}) {
       await transport.handleRequest(req, res, req.body);
     } catch (err) {
       const caseCode = errorTracker.capture(err, req, { status: 500 });
-      console.error(`MCP request failed (${caseCode}):`, err.message);
+      console.error(`MCP request failed (${caseCode}):`, errorTracker.logged(err));
       // JSON-RPC allows no extra members at the top: the code goes in error.data.
       if (!res.headersSent) {
         res.status(500).type("application/json").send(JSON.stringify({ jsonrpc: "2.0", error: { code: -32603, message: "Internal error", data: { caseCode, requestId: req.id } }, id: null }));
@@ -224,16 +224,18 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /**
  * Listens, and stops gracefully on SIGTERM / SIGINT: not ready at once, the
  * requests in flight get config.shutdownGraceMs, then the server and the
- * replay cache close and the process exits 0. A second signal exits 1.
+ * replay cache close and the process exits 0. A second signal exits 1. An
+ * uncaught exception or rejection exits 1 once its crash event is sent.
  */
 function serve(config = loadConfig(), { exit = (code) => process.exit(code), on = (signal, fn) => process.on(signal, fn), log = console, pollMs = 100, onListening = () => {} } = {}) {
-  errorTracker.installProcessHooks();
+  // Nothing else here handles a crash: the process ends once its crash event is sent, and a clean one is started.
+  errorTracker.installProcessHooks({ exit: true });
   errorTracker.wrapFetch();
   const app = createApp(config);
   const { state, verify } = app.locals;
   const server = app.listen(config.port, config.host, () => {
     // Build the docs index now, so the first question does not wait for it.
-    require("./docsSearch").search(config.docsUrl, "touchque").catch((err) => log.error("docs index:", err.message));
+    require("./docsSearch").search(config.docsUrl, "touchque").catch((err) => log.error("docs index:", errorTracker.logged(err)));
     log.error(`Touchque MCP ${core.PACKAGE_VERSION} on http://${config.host}:${config.port}${new URL(config.resource).pathname} (resource ${config.resource}, issuer ${config.issuer})`);
     if (config.publicFallbacks.length) log.error(`${config.publicFallbacks.join(", ")} not set: calling the public address; set the internal one`);
     onListening(server);

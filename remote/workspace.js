@@ -10,7 +10,8 @@
 const { internalHeaders } = require("./config");
 const errorTracker = require("../utils/errorTracker");
 
-// The current MCP request's id on the dashboard call it makes, so both sides' error events line up.
+// The current MCP request's id on the calls it makes (the SSO exchange and the dashboard), so the
+// error events of both sides line up.
 function requestIdHeader() {
   const req = errorTracker.currentRequest();
   return req && req.id ? { "x-request-id": req.id } : {};
@@ -19,10 +20,27 @@ function requestIdHeader() {
 class WorkspaceError extends Error {
   constructor(status, code, message, body) {
     super(message);
+    this.name = "WorkspaceError";
     this.status = status;
     this.code = code;
     this.body = body;
   }
+}
+
+/**
+ * A call Touchque failed (5xx) or that refused this server's own credentials or the token it was given (401) is an
+ * error event of this server: a refusal like the SSO exchange's 401 leaves a code. The code goes on the error
+ * (caseCode); the code the other side gave its own answer, when it gave one, is the event's data.caseCode. Other
+ * refusals (a feature that is off, a role that may not) are answers, not errors.
+ */
+function captured(err, call, path) {
+  if (!(err.status >= 500 || err.status === 401)) return err;
+  try {
+    const theirs = err.body && typeof err.body.caseCode === "string" ? err.body.caseCode : undefined;
+    const data = { call, path: String(path).split("?")[0].slice(0, 200), ...(theirs && { caseCode: theirs }) };
+    err.caseCode = errorTracker.capture(err, null, { data });
+  } catch { /* never throws */ }
+  return err;
 }
 
 // One connection (an AI tool's grant, `gid`) → the organization it works in now.
@@ -50,12 +68,12 @@ function createWorkspace(config, auth) {
   async function postSso(path, body) {
     const res = await fetch(`${config.sso}${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-touchque-mcp-secret": config.secret, "user-agent": "touchque-mcp-remote", ...internalHeaders(config) },
+      headers: { "content-type": "application/json", "x-touchque-mcp-secret": config.secret, "user-agent": "touchque-mcp-remote", ...internalHeaders(config), ...requestIdHeader() },
       body: JSON.stringify({ subject_token: token, ...body }),
       signal: AbortSignal.timeout(15000),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new WorkspaceError(res.status, data.error || "sso_error", data.error_description || data.message || `The SSO answered ${res.status}`, data);
+    if (!res.ok) throw captured(new WorkspaceError(res.status, data.error || "sso_error", data.error_description || data.message || `The SSO answered ${res.status}`, data), "sso", path);
     return data;
   }
 
@@ -100,7 +118,7 @@ function createWorkspace(config, auth) {
     }
     if (!res.ok) {
       const message = (data && (data.message || data.error_description || (typeof data.error === "string" && data.error))) || `HTTP ${res.status}`;
-      throw new WorkspaceError(res.status, (data && typeof data.error === "string" && data.error) || `http_${res.status}`, message, data);
+      throw captured(new WorkspaceError(res.status, (data && typeof data.error === "string" && data.error) || `http_${res.status}`, message, data), "dashboard", path);
     }
     return data;
   }

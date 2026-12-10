@@ -191,6 +191,23 @@ describe('fingerprint', () => {
   });
 });
 
+describe('host', () => {
+  test('an event names the VM from TQ_HOST_NAME, else the machine it ran on', () => {
+    tracker.configure({ service: 'sso', url: 'http://127.0.0.1:9', secret: SECRET });
+    const was = process.env.TQ_HOST_NAME;
+    try {
+      process.env.TQ_HOST_NAME = ' app-b ';
+      tracker.capture(new Error('one'));
+      tracker.reference(null, { type: 'SignInError' });
+      delete process.env.TQ_HOST_NAME;
+      tracker.capture(new Error('two'));
+    } finally {
+      if (was === undefined) delete process.env.TQ_HOST_NAME; else process.env.TQ_HOST_NAME = was;
+    }
+    expect(tracker._internals.queue.map((q) => q.event.host)).toEqual(['app-b', 'app-b', require('os').hostname()]);
+  });
+});
+
 describe('express', () => {
   function app() {
     const a = express();

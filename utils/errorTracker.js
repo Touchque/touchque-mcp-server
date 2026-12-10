@@ -107,6 +107,14 @@ const cfg = {
   log: null,
 };
 
+/**
+ * The machine an event comes from: TQ_HOST_NAME (the VM's name, which a
+ * container's own hostname does not say), else this host's name.
+ */
+function hostName() {
+  return (String(process.env.TQ_HOST_NAME || '').trim() || os.hostname()).slice(0, 100);
+}
+
 // ---------------------------------------------------------------- codes
 
 function randomChars(n) {
@@ -923,7 +931,7 @@ function stubEvent(stub) {
     product: stub.product,
     service: cfg.service,
     release: cfg.release,
-    host: os.hostname(),
+    host: hostName(),
     env: cfg.env,
     severity: stub.severity,
     occurredAt: new Date(stub.minute * 60000).toISOString(),
@@ -1025,7 +1033,7 @@ function capture(err, req, extra = {}) {
       product: productOf(extra.product, r),
       service: cfg.service,
       release: cfg.release,
-      host: os.hostname(),
+      host: hostName(),
       env: cfg.env,
       kind: extra.kind || (severity === 'fatal' ? 'crash' : 'server'),
       severity,
@@ -1091,7 +1099,7 @@ function reference(req, what = {}) {
       product: productOf(what.product, r),
       service: cfg.service,
       release: cfg.release,
-      host: os.hostname(),
+      host: hostName(),
       env: cfg.env,
       kind: 'reference',
       severity: 'warning',

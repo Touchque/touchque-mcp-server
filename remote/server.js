@@ -224,10 +224,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /**
  * Listens, and stops gracefully on SIGTERM / SIGINT: not ready at once, the
  * requests in flight get config.shutdownGraceMs, then the server and the
- * replay cache close and the process exits 0. A second signal exits 1.
+ * replay cache close and the process exits 0. A second signal exits 1. An
+ * uncaught exception or rejection exits 1 once its crash event is sent.
  */
 function serve(config = loadConfig(), { exit = (code) => process.exit(code), on = (signal, fn) => process.on(signal, fn), log = console, pollMs = 100, onListening = () => {} } = {}) {
-  errorTracker.installProcessHooks();
+  // Nothing else here handles a crash: the process ends once its crash event is sent, and a clean one is started.
+  errorTracker.installProcessHooks({ exit: true });
   errorTracker.wrapFetch();
   const app = createApp(config);
   const { state, verify } = app.locals;

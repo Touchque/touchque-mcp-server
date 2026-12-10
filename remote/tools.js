@@ -461,7 +461,9 @@ function describeError(err) {
       org_not_approved: "The organization has not approved this AI tool yet: an owner or admin can.",
       forbidden: "The person's role may not do this (owners and admins can).",
     };
-    const ref = err.body && typeof err.body.caseCode === "string" ? `\nReference: ${err.body.caseCode}` : "";
+    // The other side's own code when it gave one (its event has the real error), else this server's.
+    const code = err.body && typeof err.body.caseCode === "string" ? err.body.caseCode : err.caseCode;
+    const ref = code ? `\nReference: ${code}` : "";
     return `Touchque answered ${err.status} ${err.code}: ${err.message}${hints[err.code] ? `\n${hints[err.code]}` : ""}${ref}`;
   }
   return `Error: ${err.message}${err.caseCode ? `\nReference: ${err.caseCode}` : ""}`;

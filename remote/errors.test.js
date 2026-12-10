@@ -1,14 +1,16 @@
 // Error codes in the remote server: touchque_explain_case reads error events
 // (7K2-P9Q-XMA, and the older TQ-7K2P-9QXM and OR-7K2P-9QXM) as it reads
 // decisions and answers both in plain words, a failure of the server itself
-// gets a code (an event of the MCP product), and every request has an id.
+// gets a code (an event of the MCP product), so do Touchque's 5xx and 401
+// answers to its calls, every request has an id that its calls carry on, and
+// a crash ends the process once its event is sent.
 
 const test = require("node:test");
 const assert = require("node:assert");
 const { callTool } = require("./tools");
 const { loadConfig } = require("./config");
-const { createApp } = require("./server");
-const { WorkspaceError } = require("./workspace");
+const { createApp, serve } = require("./server");
+const { WorkspaceError, createWorkspace } = require("./workspace");
 const errorTracker = require("../utils/errorTracker");
 
 const cfg = loadConfig({});
@@ -173,4 +175,78 @@ test("a Touchque Login error page's code says what the person saw, why, what to 
     "Redirect URI sent: https://shop.example.com/cb",
     "Registered redirect URIs: https://shop.example.com/callback",
   ].join("\n"));
+});
+
+test("Touchque's 401 to the SSO exchange and a 5xx of the dashboard are error events with a code; the calls carry the request id; other refusals are no events", async () => {
+  errorTracker.configure({ url: "http://127.0.0.1:9", secret: "x".repeat(40) });
+  const realFetch = globalThis.fetch;
+  const seen = [];
+  const answers = [];
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), headers: init.headers });
+    const [status, body] = answers.shift();
+    return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  };
+  const config = loadConfig({ TOUCHQUE_MCP_SECRET: "s".repeat(40), TOUCHQUE_SSO_URL: "http://sso.test", TOUCHQUE_DASHBOARD_API: "http://dash.test" });
+  const inRequest = (id, fn) => new Promise((resolve, reject) => {
+    errorTracker.requestId()({ headers: { "x-request-id": id } }, { setHeader() {} }, () => fn().then(resolve, reject));
+  });
+  const queuedOf = (shown) => errorTracker._internals.queue.find((q) => errorTracker.formatCode(q.event.code) === shown);
+  try {
+    const ws = createWorkspace(config, { claims: { jti: "j1", gid: "g1", sub: "u1", org_id: "o1" }, token: "access", scopes: ["touchque:read"] });
+
+    answers.push([401, { error: "invalid_token", error_description: "The access token is not valid for Touchque's MCP server" }]);
+    const exchange = await inRequest("rq_mcp_test_1", () => explainCase("7K2-P9Q-XMA", ws));
+    assert.equal(seen[0].url, "http://sso.test/sso/mcp/touchque/exchange");
+    assert.equal(seen[0].headers["x-request-id"], "rq_mcp_test_1");
+    assert.equal(exchange.isError, true);
+    const own = /\nReference: ([A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3})$/.exec(exchange.content[0].text);
+    assert.ok(own, exchange.content[0].text);
+    const ev = queuedOf(own[1]).event;
+    assert.deepEqual([ev.error.type, ev.error.status, ev.error.code, ev.request.id, ev.service], ["WorkspaceError", 401, "invalid_token", "rq_mcp_test_1", "mcp"]);
+    assert.deepEqual(ev.data, { call: "sso", path: "/sso/mcp/touchque/exchange" });
+
+    answers.push([200, { dashboard_token: "dt", expires_in: 300, organization: { id: "o1", name: "Acme" } }]);
+    answers.push([500, { error: "Internal Server Error", caseCode: "AAA-HBB-BHC" }]);
+    const failed = await inRequest("rq_mcp_test_2", () => explainCase("7K2-P9Q-XMA", ws));
+    assert.equal(seen[2].url, "http://dash.test/v1/errors/7K2P9QXMA");
+    assert.equal(seen[2].headers["x-request-id"], "rq_mcp_test_2");
+    assert.match(failed.content[0].text, /\nReference: AAA-HBB-BHC$/);
+    const dashEvent = errorTracker._internals.queue.map((q) => q.event).find((e) => e.request && e.request.id === "rq_mcp_test_2");
+    assert.deepEqual([dashEvent.error.status, dashEvent.data], [500, { call: "dashboard", path: "/v1/errors/7K2P9QXMA", caseCode: "AAA-HBB-BHC" }]);
+
+    const before = errorTracker._internals.queue.length;
+    answers.push([403, { error: "forbidden", message: "Not allowed" }]);
+    const refused = await inRequest("rq_mcp_test_3", () => explainCase("7K2-P9Q-XMA", ws));
+    assert.doesNotMatch(refused.content[0].text, /Reference:/);
+    assert.equal(errorTracker._internals.queue.length, before);
+  } finally {
+    globalThis.fetch = realFetch;
+    errorTracker._internals._reset();
+    errorTracker.configure({ url: null, secret: null });
+  }
+});
+
+test("the server has the tracker end the process once a crash's event is sent", async () => {
+  const docs = require("./docsSearch");
+  const real = { hooks: errorTracker.installProcessHooks, wrap: errorTracker.wrapFetch, search: docs.search };
+  const asked = [];
+  errorTracker.installProcessHooks = (options) => { asked.push(options); };
+  errorTracker.wrapFetch = () => {};
+  docs.search = async () => [];
+  let exited = null;
+  try {
+    const config = loadConfig({ PORT: "0", TOUCHQUE_MCP_SECRET: "s".repeat(40), SHUTDOWN_GRACE_MS: "0", TOUCHQUE_MCP_RESOURCE: "https://api.example.com/mcp" });
+    let stop;
+    await new Promise((resolve) => {
+      ({ stop } = serve(config, { exit: (code) => { exited = code; }, on: () => {}, log: { error: () => {} }, pollMs: 5, onListening: resolve }));
+    });
+    assert.deepEqual(asked, [{ exit: true }]);
+    await stop("SIGTERM");
+    assert.equal(exited, 0);
+  } finally {
+    errorTracker.installProcessHooks = real.hooks;
+    errorTracker.wrapFetch = real.wrap;
+    docs.search = real.search;
+  }
 });

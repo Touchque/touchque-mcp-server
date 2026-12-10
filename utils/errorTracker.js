@@ -13,6 +13,10 @@
 // which runs apart from the product databases. Nothing here ever waits for the
 // collector or throws into the caller.
 //
+// An event names an account only as resolveActor (or the caller) gives it;
+// it never carries a session hash. A request that sets req.tqNoBody (one whose
+// body is a device-check report) is sent without its body.
+//
 // A request keeps the last Error given to console.error, to the logger or to
 // logged() while it runs: when it then answers 500 or more, that error is
 // filed under the request's code with its own stack, its causes and the place
@@ -197,7 +201,7 @@ function readCode(value) {
 
 // Field names never kept (lower-case, without - _ or spaces): the same rules
 // as the request log snapshot (utils/requestSnapshot.js in the authenticator).
-const SECRET_WORD = /(accountnumber|accountno|cardnumber|password|passwd|passphrase|passcode|secret|token|apikey|privatekey|signingkey|masterkey|encryptionkey|credential|signature|cookie|authorization|seed|assertion|attestation|hmac|otp|recoverycode|backupcode|clientdatajson|authenticatordata|userhandle|samlresponse|samlrequest|relaystate|magiclink|resetlink|invitelink|sessionid|nationalid)/;
+const SECRET_WORD = /(accountnumber|accountno|cardnumber|password|passwd|passphrase|passcode|secret|token|apikey|privatekey|signingkey|masterkey|encryptionkey|credential|signature|cookie|authorization|seed|assertion|attestation|hmac|otp|recoverycode|backupcode|clientdatajson|authenticatordata|userhandle|samlresponse|samlrequest|relaystate|magiclink|resetlink|invitelink|sessionid|nationalid|biometrics|clientsignals|deviceriskrequestid|devicefingerprint)/;
 const SECRET_END = /(code|codes|key|keys|pin|challenge|response|proof|nonce|sid|jwt|verifier|grant|sealed|magic|dpop|cvv|cvc|iban|ssn|tckn|tcno|rawid|sig|pass|pwd|link|ticket|invitation|invite|devicerisk|hash)$/;
 const PLAIN_CODE = /^(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|P\d{4}|[A-Z]{2,3}|[a-z]{2,3}(?:-[A-Z]{2})?|[a-z][a-z0-9]*(?:_[a-z0-9]+)+)$/;
 const CODE_LIKE = /(code|codes|response)$/;
@@ -812,7 +816,7 @@ function requestPart(req) {
     path: maskString(rawPath, 500),
     query: req.query && Object.keys(req.query).length ? maskValue(req.query) : undefined,
     headers: maskHeaders(headers),
-    body: maskBody(req.body, headers['content-type']),
+    body: req.tqNoBody ? undefined : maskBody(req.body, headers['content-type']),
     bodyBytes: Number(headers['content-length']) || undefined,
     ip: req.ip || (req.socket && req.socket.remoteAddress) || null,
     userAgent: headers['user-agent'] ? cut(headers['user-agent'], 400) : null,
@@ -821,6 +825,19 @@ function requestPart(req) {
     lang: headers['accept-language'] ? cut(headers['accept-language'], 100) : null,
     durationMs: req._tqStart ? Date.now() - req._tqStart : undefined,
   };
+}
+
+/** The actor an event names: the one given, else resolveActor's; never with a session hash. */
+function actorFor(given, r) {
+  const actor = given || (r && cfg.resolveActor ? safe(() => cfg.resolveActor(r)) : null) || undefined;
+  return withoutSessionHash(actor);
+}
+
+function withoutSessionHash(actor) {
+  if (!actor || typeof actor !== 'object' || !Object.prototype.hasOwnProperty.call(actor, 'sessionHash')) return actor;
+  const out = {};
+  for (const [k, v] of Object.entries(actor)) if (k !== 'sessionHash') out[k] = v;
+  return out;
 }
 
 function errorPart(err, extra) {
@@ -1056,7 +1073,7 @@ function capture(err, req, extra = {}) {
     const error = errorPart(err, extra);
     const request = r ? requestPart(r) : undefined;
     const fingerprint = fingerprintOf(cfg.service, error.type, request && request.route, error.stack, error.message);
-    const actor = extra.actor || (r && cfg.resolveActor ? safe(() => cfg.resolveActor(r)) : null) || undefined;
+    const actor = actorFor(extra.actor, r);
     const gate = upgrade ? { drop: false } : throttled(fingerprint, actor);
     if (gate.drop) {
       holdDropped(code, fingerprint, gate.minute, actor, severity, () => ({
@@ -1123,7 +1140,7 @@ function reference(req, what = {}) {
     };
     const request = r ? { ...requestPart(r), body: undefined, bodyBytes: undefined } : undefined;
     const fingerprint = fingerprintOf(cfg.service, error.type, request && request.route, null, error.code || error.message);
-    const actor = what.actor || (r && cfg.resolveActor ? safe(() => cfg.resolveActor(r)) : null) || undefined;
+    const actor = actorFor(what.actor, r);
     const gate = throttled(fingerprint, actor);
     if (gate.drop) {
       holdDropped(code, fingerprint, gate.minute, actor, 'warning', () => ({
@@ -1605,6 +1622,7 @@ async function sendBatch(batch) {
   const gen = generation;
   try {
     await enriched(batch.map((b) => b.event));
+    for (const b of batch) if (b.event.actor) b.event.actor = withoutSessionHash(b.event.actor);
     const res = await collectorFetch('POST', '/v1/ingest', { events: batch.map((b) => b.event) });
     if (!res.ok && res.status >= 500) throw new Error(`collector answered ${res.status}`);
     if (!res.ok) refused(res, batch);

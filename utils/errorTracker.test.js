@@ -182,6 +182,22 @@ describe('masking', () => {
     expect(tracker.maskBody(Buffer.from('abc'))).toEqual({ _binary: true, bytes: 3 });
     expect(tracker.maskBody({ a: 1 }, 'multipart/form-data')).toEqual({ _binary: true });
   });
+
+  test('device-check fields are never kept: Device risk request ids, client signals, biometrics and device fingerprints', () => {
+    const body = tracker.maskBody({
+      email: 'ada@example.com', password: 'p', deviceRiskRequestId: 'drr_01HZY3', device_risk_request_id: 'drr_2',
+      clientSignals: { webdriver: false, plugins: 3 }, 'client-signals': 'x', biometrics: { keys: 41, mouse: 120 },
+      deviceFingerprint: 'c4f1e2', device_fingerprint: 'abc', biometricsEnabled: true,
+    }, 'application/json');
+    expect(body.email).toBe('ada@example.com');
+    for (const k of ['password', 'deviceRiskRequestId', 'device_risk_request_id', 'clientSignals', 'client-signals', 'biometrics', 'deviceFingerprint', 'device_fingerprint']) {
+      expect(body[k]).toBe('[masked]');
+    }
+    expect(body.biometricsEnabled).toBe(true);
+    const text = tracker.maskString('identify failed deviceRiskRequestId=drr_01HZY3ABC clientSignals: "bot-ish" deviceFingerprint="c4f1e2d3" biometrics: keys41');
+    expect(text).toBe('identify failed deviceRiskRequestId=[masked] clientSignals: "[masked]" deviceFingerprint="[masked]" biometrics: [masked]');
+    expect(tracker.maskBody('{"deviceRiskRequestId":"drr_9","clientSignals":{"a":1}}', 'text/plain')).not.toMatch(/drr_9|"a":1/);
+  });
 });
 
 describe('fingerprint', () => {
@@ -910,6 +926,58 @@ describe('crashes', () => {
     } finally {
       process.exit = realExit;
       process.stdout.write = write;
+      c.server.close();
+    }
+  });
+});
+
+describe('people and device checks', () => {
+  test('a request that sets tqNoBody (a device-check report) is sent without its body; others keep theirs', () => {
+    tracker.configure({ service: 'auth', url: 'http://127.0.0.1:9', secret: SECRET });
+    const report = '{"v":1,"signals":{"canvas":"c4f1e2d3","fonts":41}}';
+    const req = (extra) => ({
+      method: 'POST', originalUrl: '/device-risk/identify', ip: '203.0.113.5',
+      headers: { 'content-type': 'text/plain', 'content-length': String(report.length), 'user-agent': 'UA' }, body: report, ...extra,
+    });
+    tracker.capture(new Error('identify failed'), req({ tqNoBody: true }), { status: 500 });
+    tracker._internals.als.run({ req: req({ tqNoBody: true }), steps: [] }, () => tracker.noteLogged(['Identify relay failed', new Error('relay failed')]));
+    tracker.capture(new Error('identify failed'), req({}), { status: 500 });
+    const events = tracker._internals.queue.map((q) => q.event);
+    expect(events.map((e) => `${e.severity} ${e.error.message}`)).toEqual(['error identify failed', 'warning relay failed', 'error identify failed']);
+    const [left, warned, kept] = events;
+    expect(left.request.method).toBe('POST');
+    expect(left.request.route).toBe('/device-risk/identify');
+    expect(left.request.body).toBeUndefined();
+    expect(JSON.stringify(left)).not.toContain('signals');
+    expect(warned.request.body).toBeUndefined();
+    expect(kept.request.body).toBe(report);
+  });
+
+  test('an event never carries a session hash, whoever names the actor; the signing-in actor goes as it is', async () => {
+    const c = await collector();
+    try {
+      tracker.configure({
+        service: 'sso', url: c.url, secret: SECRET,
+        resolveActor: (req) => (req.headers['x-signing-in']
+          ? { type: 'member', userId: 'u1', orgId: 'o1', role: 'signing_in' }
+          : { type: 'member', userId: 'u2', orgId: 'o2', sessionHash: 'h1' }),
+        enrich: (events) => { for (const e of events) if (e.actor && e.actor.userId === 'u3') e.actor.sessionHash = 'h2'; },
+      });
+      const req = (headers) => ({ method: 'GET', originalUrl: '/sso/authorize', headers });
+      tracker.capture(new Error('one'), req({ 'x-signing-in': '1' }));
+      tracker.capture(new Error('two'), req({}));
+      tracker.reference(req({}), { type: 'SignInError', errorCode: 'app_request_invalid' });
+      tracker.capture(new Error('three'), null, { actor: { type: 'member', userId: 'u3', sessionHash: 'h3' } });
+      await tracker.flush();
+      const events = c.received.flatMap((r) => r.body.events);
+      expect(events.map((e) => e.actor)).toEqual([
+        { type: 'member', userId: 'u1', orgId: 'o1', role: 'signing_in' },
+        { type: 'member', userId: 'u2', orgId: 'o2' },
+        { type: 'member', userId: 'u2', orgId: 'o2' },
+        { type: 'member', userId: 'u3' },
+      ]);
+      expect(c.received.map((r) => r.raw).join('')).not.toContain('sessionHash');
+    } finally {
       c.server.close();
     }
   });

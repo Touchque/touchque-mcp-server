@@ -86,11 +86,32 @@ const FLUSH_ALL_MS = 4000;
 const als = new AsyncLocalStorage();
 const nativeFetch = typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null;
 
+/**
+ * The collector's address and keys, from the environment:
+ *   ERRORS_URL                                the collector
+ *   ERRORS_WRITE_KEY_ID + ERRORS_WRITE_KEY    this sender's key for POST /v1/ingest, named in x-tq-errors-key
+ *   ERRORS_READ_KEY_ID + ERRORS_READ_KEY      the key for every other call (collectorFetch: reads and changes)
+ *   ERRORS_TICKET_SECRET                      signs and checks browser tickets
+ *   ERRORS_INGEST_SECRET                      the shared secret: signs, without a key header, what has no key
+ *                                             of its own set (both id and secret), and the tickets without
+ *                                             ERRORS_TICKET_SECRET
+ */
+function envKeys(env = process.env) {
+  return {
+    url: env.ERRORS_URL || null,
+    secret: env.ERRORS_INGEST_SECRET || null,
+    writeKeyId: env.ERRORS_WRITE_KEY_ID || null,
+    writeKey: env.ERRORS_WRITE_KEY || null,
+    readKeyId: env.ERRORS_READ_KEY_ID || null,
+    readKey: env.ERRORS_READ_KEY || null,
+    ticketSecret: env.ERRORS_TICKET_SECRET || null,
+  };
+}
+
 const cfg = {
   service: 'unknown',
   release: process.env.TQ_RELEASE || process.env.TQ_IMAGE_TAG || null,
-  url: process.env.ERRORS_URL || null,
-  secret: process.env.ERRORS_INGEST_SECRET || null,
+  ...envKeys(),
   env: process.env.NODE_ENV || 'development',
   // resolveOwner(req) may say 'touchque' for a request made in an
   // organisation's name that is Touchque's own (its platform key); an event
@@ -1443,9 +1464,9 @@ let backoff = 0;
 let refusedWarnedAt = 0;
 const REFUSED_WARN_MS = 10 * 60 * 1000;
 
-/** Whether events are sent: a collector address and a way to sign. */
+/** Whether events are sent: a collector address and a way to sign them. */
 function active() {
-  return Boolean(cfg.url && cfg.secret);
+  return Boolean(cfg.url && keyFor('POST', '/v1/ingest'));
 }
 
 function spill(event) {
@@ -1526,13 +1547,37 @@ function verifySignature(secret, header, method, pathWithQuery, rawBody, skewSec
   return got.length === want.length && crypto.timingSafeEqual(got, want);
 }
 
-/** A signed call to the collector (also used by the read routes in SSO and dash-be). */
+// A key id as it may go in a header: printable ASCII without spaces.
+const KEY_ID_RE = /^[\x21-\x7e]{1,200}$/;
+
+/**
+ * The key a call to the collector is signed with: POST /v1/ingest with the
+ * write key, any other call with the read key, each when both its id and its
+ * secret are set ({ id, secret }); else the shared ERRORS_INGEST_SECRET
+ * without a key header ({ id: null, secret }); null when there is none.
+ */
+function keyFor(method, pathWithQuery) {
+  const ingest = String(method).toUpperCase() === 'POST' && String(pathWithQuery).split('?')[0] === '/v1/ingest';
+  const id = ingest ? cfg.writeKeyId : cfg.readKeyId;
+  const secret = ingest ? cfg.writeKey : cfg.readKey;
+  if (typeof id === 'string' && KEY_ID_RE.test(id) && secret) return { id, secret };
+  return cfg.secret ? { id: null, secret: cfg.secret } : null;
+}
+
+/**
+ * A signed call to the collector: the batches of events, and the read and
+ * change routes in SSO and dash-be. Throws errors_unconfigured without an
+ * address or a key for it.
+ */
 async function collectorFetch(method, pathWithQuery, body, { timeoutMs = 5000 } = {}) {
-  if (!cfg.url || !cfg.secret || !nativeFetch) { const e = new Error('error collector not configured'); e.code = 'errors_unconfigured'; throw e; }
+  const key = cfg.url ? keyFor(method, pathWithQuery) : null;
+  if (!key || !nativeFetch) { const e = new Error('error collector not configured'); e.code = 'errors_unconfigured'; throw e; }
   const raw = body === undefined ? '' : JSON.stringify(body);
+  const headers = { 'content-type': 'application/json', 'x-tq-errors-sig': sign(key.secret, method, pathWithQuery, raw) };
+  if (key.id) headers['x-tq-errors-key'] = key.id;
   const res = await nativeFetch(`${cfg.url.replace(/\/$/, '')}${pathWithQuery}`, {
     method,
-    headers: { 'content-type': 'application/json', 'x-tq-errors-sig': sign(cfg.secret, method, pathWithQuery, raw) },
+    headers,
     body: raw || undefined,
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -1622,15 +1667,21 @@ function ticketKey(secret) {
   return crypto.createHmac('sha256', secret).update('browser-ticket').digest();
 }
 
+/** What browser tickets are signed and checked with: ERRORS_TICKET_SECRET, else ERRORS_INGEST_SECRET. */
+function ticketSecret() {
+  return cfg.ticketSecret || cfg.secret || null;
+}
+
 /** A short-lived ticket naming who a browser's error events belong to. */
 function issueTicket({ userId = null, orgId = null, workspaceId = null, role = null } = {}, ttlSec = TICKET_TTL_SEC) {
-  if (!cfg.secret) return null;
+  const secret = ticketSecret();
+  if (!secret) return null;
   const payload = Buffer.from(JSON.stringify({ u: userId, o: orgId, w: workspaceId, r: role, exp: Math.floor(Date.now() / 1000) + ttlSec })).toString('base64url');
-  const mac = crypto.createHmac('sha256', ticketKey(cfg.secret)).update(payload).digest('base64url');
+  const mac = crypto.createHmac('sha256', ticketKey(secret)).update(payload).digest('base64url');
   return { ticket: `v1.${payload}.${mac}`, expiresIn: ttlSec };
 }
 
-function verifyTicket(ticket, secret = cfg.secret) {
+function verifyTicket(ticket, secret = ticketSecret()) {
   if (!secret || typeof ticket !== 'string' || ticket.length > 2000) return null;
   const parts = ticket.split('.');
   if (parts.length !== 3 || parts[0] !== 'v1') return null;
@@ -1645,7 +1696,8 @@ function verifyTicket(ticket, secret = cfg.secret) {
 // ---------------------------------------------------------------- setup
 
 function configure(options = {}) {
-  for (const k of ['service', 'release', 'url', 'secret', 'env', 'resolveOwner', 'resolveProduct', 'product', 'enrich', 'resolveActor', 'routeOf', 'log']) {
+  for (const k of ['service', 'release', 'url', 'secret', 'writeKeyId', 'writeKey', 'readKeyId', 'readKey', 'ticketSecret', 'env',
+    'resolveOwner', 'resolveProduct', 'product', 'enrich', 'resolveActor', 'routeOf', 'log']) {
     if (options[k] !== undefined) cfg[k] = options[k];
   }
   return module.exports;
@@ -1668,5 +1720,5 @@ module.exports = {
   trackJob,
   flush, collectorFetch, sign, verifySignature, issueTicket, verifyTicket,
   maskString, maskValue, maskHeaders, maskBody, fingerprintOf, frames,
-  _internals: { queue, stubs, cfg, als, secretName, validTckn, shrink, trimPrisma, takeBatch, releaseStubs, fatal, _reset },
+  _internals: { queue, stubs, cfg, als, secretName, validTckn, shrink, trimPrisma, takeBatch, releaseStubs, fatal, envKeys, keyFor, _reset },
 };

@@ -70,7 +70,7 @@ function collector(status = 200) {
     let raw = '';
     req.on('data', (c) => { raw += c; });
     req.on('end', () => {
-      received.push({ path: req.url, sig: req.headers['x-tq-errors-sig'], raw, body: JSON.parse(raw || '{}') });
+      received.push({ method: req.method, path: req.url, key: req.headers['x-tq-errors-key'], sig: req.headers['x-tq-errors-sig'], raw, body: JSON.parse(raw || '{}') });
       res.writeHead(status, { 'content-type': 'application/json' });
       res.end(status === 200 ? '{"stored":1}' : '{"error":"bad_signature"}');
     });
@@ -80,7 +80,10 @@ function collector(status = 200) {
 
 afterEach(() => {
   tracker._internals._reset();
-  tracker.configure({ url: null, secret: null, resolveOwner: null, resolveProduct: null, product: null, enrich: null, resolveActor: null, routeOf: null, service: 'test' });
+  tracker.configure({
+    url: null, secret: null, writeKeyId: null, writeKey: null, readKeyId: null, readKey: null, ticketSecret: null,
+    resolveOwner: null, resolveProduct: null, product: null, enrich: null, resolveActor: null, routeOf: null, service: 'test',
+  });
 });
 
 describe('codes', () => {
@@ -983,6 +986,90 @@ describe('masking inside messages and stacks', () => {
     expect(out.error.stack).toBe(event.error.stack);
     expect(out.error.cause).toEqual([{ type: 'Error', message: 'y' }, { type: 'Error', message: 'z' }]);
     expect(out.data.answered).toBe(500);
+  });
+});
+
+describe('keys', () => {
+  const WRITE = 'w'.repeat(40);
+  const READ = 'r'.repeat(40);
+  const TICKETS = 't'.repeat(40);
+
+  test('the environment names each key', () => {
+    expect(tracker._internals.envKeys({
+      ERRORS_URL: 'http://errors:7000', ERRORS_INGEST_SECRET: 's', ERRORS_WRITE_KEY_ID: 'auth-1', ERRORS_WRITE_KEY: 'w',
+      ERRORS_READ_KEY_ID: 'read-1', ERRORS_READ_KEY: 'r', ERRORS_TICKET_SECRET: 't',
+    })).toEqual({ url: 'http://errors:7000', secret: 's', writeKeyId: 'auth-1', writeKey: 'w', readKeyId: 'read-1', readKey: 'r', ticketSecret: 't' });
+    expect(tracker._internals.envKeys({})).toEqual({ url: null, secret: null, writeKeyId: null, writeKey: null, readKeyId: null, readKey: null, ticketSecret: null });
+  });
+
+  test('events are signed with the write key it names in x-tq-errors-key; reads and changes with the read key', async () => {
+    const c = await collector();
+    try {
+      tracker.configure({ service: 'auth', url: c.url, secret: SECRET, writeKeyId: 'auth-write-1', writeKey: WRITE, readKeyId: 'sso-read-1', readKey: READ });
+      tracker.capture(new Error('signed'));
+      await tracker.flush();
+      await tracker.collectorFetch('GET', '/v1/jobs');
+      await tracker.collectorFetch('POST', '/v1/erase', { userId: 'u1' });
+      const [ingest, read, change] = c.received;
+      expect(ingest).toMatchObject({ path: '/v1/ingest', key: 'auth-write-1' });
+      expect(tracker.verifySignature(WRITE, ingest.sig, 'POST', '/v1/ingest', ingest.raw)).toBe(true);
+      expect(tracker.verifySignature(SECRET, ingest.sig, 'POST', '/v1/ingest', ingest.raw)).toBe(false);
+      expect(read).toMatchObject({ path: '/v1/jobs', key: 'sso-read-1' });
+      expect(tracker.verifySignature(READ, read.sig, 'GET', '/v1/jobs', '')).toBe(true);
+      expect(change).toMatchObject({ path: '/v1/erase', key: 'sso-read-1' });
+      expect(tracker.verifySignature(READ, change.sig, 'POST', '/v1/erase', change.raw)).toBe(true);
+    } finally {
+      c.server.close();
+    }
+  });
+
+  test('without both its id and its secret a key is not used: ERRORS_INGEST_SECRET signs without a key header, as before', async () => {
+    const c = await collector();
+    try {
+      tracker.configure({ service: 'sso', url: c.url, secret: SECRET, writeKeyId: 'sso-write-1', readKey: READ });
+      tracker.capture(new Error('shared secret'));
+      await tracker.flush();
+      await tracker.collectorFetch('GET', '/v1/stats?alerts=1');
+      tracker.configure({ writeKeyId: 'bad id\r\nx-other: 1', writeKey: WRITE });
+      tracker.capture(new Error('a key id no header can carry'));
+      await tracker.flush();
+      expect(c.received.map((r) => r.path)).toEqual(['/v1/ingest', '/v1/stats?alerts=1', '/v1/ingest']);
+      for (const r of c.received) {
+        expect(r.key).toBeUndefined();
+        expect(tracker.verifySignature(SECRET, r.sig, r.method, r.path, r.raw)).toBe(true);
+      }
+    } finally {
+      c.server.close();
+    }
+  });
+
+  test('a sender with only its write key sends its events and cannot read', async () => {
+    const c = await collector();
+    try {
+      tracker.configure({ service: 'mcp', url: c.url, writeKeyId: 'mcp-write-1', writeKey: WRITE });
+      tracker.capture(new Error('write only'));
+      await tracker.flush();
+      expect(c.received).toHaveLength(1);
+      expect(c.received[0].key).toBe('mcp-write-1');
+      let refused = null;
+      try { await tracker.collectorFetch('GET', '/v1/jobs'); } catch (e) { refused = e.code; }
+      expect(refused).toBe('errors_unconfigured');
+      expect(c.received).toHaveLength(1);
+    } finally {
+      c.server.close();
+    }
+  });
+
+  test('browser tickets are signed and checked with ERRORS_TICKET_SECRET when it is set, else ERRORS_INGEST_SECRET', () => {
+    tracker.configure({ secret: SECRET, ticketSecret: TICKETS });
+    const { ticket } = tracker.issueTicket({ userId: 'u1', orgId: 'o1' });
+    expect(tracker.verifyTicket(ticket)).toMatchObject({ userId: 'u1', orgId: 'o1' });
+    expect(tracker.verifyTicket(ticket, TICKETS)).toMatchObject({ userId: 'u1' });
+    expect(tracker.verifyTicket(ticket, SECRET)).toBeNull();
+    tracker.configure({ ticketSecret: null });
+    const before = tracker.issueTicket({ userId: 'u2' }).ticket;
+    expect(tracker.verifyTicket(before)).toMatchObject({ userId: 'u2' });
+    expect(tracker.verifyTicket(before, SECRET)).toMatchObject({ userId: 'u2' });
   });
 });
 

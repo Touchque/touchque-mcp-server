@@ -930,6 +930,7 @@ test("DPoP replay cache: memory without REDIS_URL; with it, Redis SET NX EX and 
   assert.equal(shared.kind, "redis");
   assert.equal(FakeRedis.last.url, "redis://db.tq.internal:6379/3");
   assert.equal(FakeRedis.last.options.retryStrategy, retryDelay);
+  assert.equal(FakeRedis.last.options.keepAlive, 60000);
   assert.deepEqual([1, 10, 25, 1000].map(retryDelay), [200, 2000, 5000, 5000]);
   assert.equal(await shared.firstUse("j1", 120), true);
   assert.equal(await shared.firstUse("j1", 120), false);

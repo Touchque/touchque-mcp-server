@@ -16,6 +16,7 @@ const { SDKS, FRONTEND, DEVICE_RISK, MOBILE, MOBILE_PLATFORMS, MATERIAL_BUDGET, 
 const docs = require("./docsSearch");
 const { WorkspaceError } = require("./workspace");
 const errorTracker = require("../utils/errorTracker");
+const explain = require("./explain");
 
 const CATALOG = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "bundled", "features.json"), "utf8"));
 const BUNDLED = path.join(__dirname, "..", "bundled");
@@ -132,7 +133,7 @@ const TOOLS = [
   },
   {
     name: "touchque_explain_case",
-    description: "Explains a Touchque code: a case code (like K7P-2QX) from a refused sign-in or approval, or an error code (like 7K2-P9Q-XMA; older TQ- and OR- codes still work): what happened and why.",
+    description: "Explains a Touchque code in plain words: a case code (like K7P-2QX) from a refused sign-in, an approval or a Touchque Login error page, or an error code (like 7K2-P9Q-XMA; older TQ- and OR- codes still work): what happened, what to change, when and in which product.",
     inputSchema: { type: "object", properties: { code: STR }, required: ["code"] },
     annotations: { readOnlyHint: true, title: "Explain a case or error code" },
   },
@@ -415,7 +416,7 @@ Which tool:
 - How-to or concept: touchque_search_docs (one call; Turkish questions work).
 - SDK published or how to install: touchque_pick_sdk (product mobile for the Mobile SDK in the company's own app, product device_risk for Touchque Device Risk).
 - Writing an integration: touchque_generate_integration, then touchque_check_integration.
-- A refused sign-in with a case code: touchque_explain_case.
+- A case code (K7P-2QX) or an error code (7K2-P9Q-XMA) someone was shown: touchque_explain_case.
 - How often each action type or category was triggered, approved or refused, per day: touchque_action_type_stats.
 - Changes (action type, API key, redirect URI, test approval): only when asked; without confirm first, then confirm: true. An API key or a redirect URI then waits for the person's phone: give them the number, then touchque_wait.
 Not in this server: prices, plans and billing (ask Touchque on support.touchque.com), usage numbers and logs (dashboard → Usage; Reports → System log), changing the webhook (dashboard → 2FA API → Webhooks).`;
@@ -898,12 +899,26 @@ async function call(name, args, ws, core, config) {
   if (name === "touchque_check_integration") return text(await checkIntegration(ws, args, core));
 
   if (name === "touchque_explain_case") {
+    // A code that is not this workspace's answers in words too; Touchque's other refusals stay errors.
+    const notHere = (err) => err instanceof WorkspaceError && err.status === 404;
     const event = errorTracker.parseCode(String(args.code || ""));
-    if (event) return text(json(await ws.dash("GET", `/v1/errors/${event}`)));
+    if (event) {
+      try {
+        return text(explain.errorText(((await ws.dash("GET", `/v1/errors/${event}`)) || {}).event));
+      } catch (err) {
+        if (notHere(err)) return text(explain.errorNotFound(errorTracker.formatCode(event)));
+        throw err;
+      }
+    }
     const c = String(args.code || "").trim().toUpperCase();
     if (!/^[A-Z0-9]{3}-?[A-Z0-9]{3}$/.test(c)) return fail("A case code looks like K7P-2QX; an error code like 7K2-P9Q-XMA (older TQ- and OR- codes still work).");
     const code = c.includes("-") ? c : `${c.slice(0, 3)}-${c.slice(3)}`;
-    return text(json(await ws.dash("GET", `/v1/cases/${encodeURIComponent(code)}`)));
+    try {
+      return text(explain.caseText(((await ws.dash("GET", `/v1/cases/${encodeURIComponent(code)}`)) || {}).case, code));
+    } catch (err) {
+      if (notHere(err)) return text(explain.caseNotFound(code));
+      throw err;
+    }
   }
 
   if (name === "get_touchque_docs") {

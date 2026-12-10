@@ -1,7 +1,7 @@
 // Error codes in the remote server: touchque_explain_case reads error events
 // (7K2-P9Q-XMA, and the older TQ-7K2P-9QXM and OR-7K2P-9QXM) as it reads
-// decisions, a failure of the server itself gets a code (an event of the MCP
-// product), and every request has an id.
+// decisions and answers both in plain words, a failure of the server itself
+// gets a code (an event of the MCP product), and every request has an id.
 
 const test = require("node:test");
 const assert = require("node:assert");
@@ -21,7 +21,7 @@ function recordingWs(answer = { ok: true }) {
 test("an error code is read from /v1/errors by its stored form, however it was typed", async () => {
   const ws = recordingWs({ event: { code: "7K2P9QXMA", service: "auth" } });
   const r = await callTool("touchque_explain_case", { code: " 7k2-p9q-xma " }, ws, {}, cfg);
-  assert.match(r.content[0].text, /7K2P9QXMA/);
+  assert.match(r.content[0].text, /^Error code: 7K2-P9Q-XMA$/m);
   for (const typed of ["7K2P9QXMA", "7k2 p9q xma", "or-7k2p-9qxm", "TQ-7K2P-9QXM", "TQ7K2P9QXM"]) await callTool("touchque_explain_case", { code: typed }, ws, {}, cfg);
   assert.deepEqual(ws.calls, [["GET", "/v1/errors/7K2P9QXMA"], ["GET", "/v1/errors/7K2P9QXMA"], ["GET", "/v1/errors/7K2P9QXMA"],
     ["GET", "/v1/errors/OR7K2P9QXM"], ["GET", "/v1/errors/TQ7K2P9QXM"], ["GET", "/v1/errors/TQ7K2P9QXM"]]);
@@ -71,4 +71,106 @@ test("answers carry the request id, a valid incoming one kept", async () => {
   } finally {
     srv.close();
   }
+});
+
+const explainCase = async (code, ws) => (await callTool("touchque_explain_case", { code }, ws, {}, cfg));
+
+test("an error code is answered in plain words: the code, the product, when, what happened and what to change", async () => {
+  const ws = recordingWs({ event: {
+    code: "7K2P9QXMA", shown: "7K2-P9Q-XMA", product: "touchque_login", service: "auth", occurredAt: "2026-12-10T14:03:27.000Z",
+    error: { type: "Error", message: "redirect_uri mismatch", status: 400 }, request: { id: "rq_abc", method: "GET", route: "/oauth/authorize" },
+    explanation: { cause: "The app sent a redirect address that is not registered.", fix: "Add the address to the app's redirect URIs.", source: "event" },
+  } });
+  const r = await explainCase("7K2-P9Q-XMA", ws);
+  assert.equal(r.isError, undefined);
+  assert.equal(r.content[0].text, [
+    "Error code: 7K2-P9Q-XMA",
+    "Product: Touchque Login",
+    "When: 2026-12-10 14:03 UTC",
+    "What happened: The app sent a redirect address that is not registered.",
+    "What to change: Add the address to the app's redirect URIs.",
+    "Request: GET /oauth/authorize, answered 400",
+    "Request id: rq_abc",
+  ].join("\n"));
+});
+
+test("a code given during a burst says so, with its error's product and times", async () => {
+  const ws = recordingWs({ event: {
+    stub: true, code: "7K2P9QXMA", shown: "7K2-P9Q-XMA", occurredAt: "2026-12-10T14:03:00.000Z",
+    group: { type: "TypeError", product: "sso", firstAt: "2026-12-09T08:00:00.000Z", lastAt: "2026-12-10T14:05:00.000Z" },
+    explanation: { cause: "This request failed because of a problem in Touchque’s own code.", fix: "Nothing to change on your side: send this code to Touchque support so it can be fixed.", source: "general" },
+  } });
+  const t = (await explainCase("7K2-P9Q-XMA", ws)).content[0].text;
+  assert.match(t, /^Error code: 7K2-P9Q-XMA\nProduct: SSO\nWhen: 2026-12-10 14:03 UTC\nThis code was given during a burst of the same error/);
+  assert.match(t, /first seen 2026-12-09 08:00 UTC and last 2026-12-10 14:05 UTC\./);
+  assert.match(t, /\nWhat to change: Nothing to change on your side: send this code to Touchque support so it can be fixed\.$/);
+});
+
+test("an error Touchque cannot explain gives its message and Touchque support; one that asks for nothing says so", async () => {
+  const bare = (await explainCase("7K2-P9Q-XMA", recordingWs({ event: { code: "7K2P9QXMA", service: "dash-be", error: { type: "Error", message: "boom" } } }))).content[0].text;
+  assert.equal(bare, [
+    "Error code: 7K2-P9Q-XMA",
+    "Product: Dashboard",
+    "What happened: Touchque has no plain explanation for this error. Its message: boom",
+    "What to change: Nothing known to change on your side. If it keeps happening, send this code to Touchque support (support.touchque.com).",
+  ].join("\n"));
+  const handled = recordingWs({ event: { code: "7K2P9QXMA", kind: "reference", explanation: { cause: "Touchque handled this on purpose and showed this code: nothing failed.", fix: null, source: "general" } } });
+  assert.match((await explainCase("7K2-P9Q-XMA", handled)).content[0].text, /\nWhat to change: Nothing\.$/);
+});
+
+test("a code that is not this workspace's says who can open it; Touchque's other refusals stay errors", async () => {
+  const notHere = (code, message) => ({ dash: async () => { throw new WorkspaceError(404, code, message); } });
+  const r = await explainCase("7k2p9qxma", notHere("error_not_found", "No error with this code in this workspace."));
+  assert.equal(r.isError, undefined);
+  assert.equal(r.content[0].text, "No error with the code 7K2-P9Q-XMA in this workspace. Codes Touchque shows can be opened by Touchque support (support.touchque.com).");
+  const c = await explainCase("k7p2qx", notHere("case_not_found", "No decision with this code in this workspace."));
+  assert.equal(c.content[0].text, "No decision or Touchque Login error page with the code K7P-2QX in this workspace. Check the code with the person who saw it.");
+  const refused = await explainCase("7K2-P9Q-XMA", { dash: async () => { throw new WorkspaceError(403, "forbidden", "Not allowed"); } });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /^Touchque answered 403 forbidden: Not allowed/);
+});
+
+test("a decision's case code says the outcome, the check that decided, why and what would have passed", async () => {
+  const ws = recordingWs({ case: {
+    code: "K7P-2QX", at: "2026-12-10T09:30:00.000Z", type: "RISK_DECISION", externalUsername: "alice@example.com", requestId: "lr_1",
+    outcome: "deny", decidedBy: "geo_policy", inputs: { country: "NG" }, evaluators: [], timeline: [],
+    reasons: [{ code: "geo_policy", text: "The workspace does not allow requests from this country" }],
+    counterfactual: { wouldPass: true, changes: [{ field: "country", text: "a request from TR" }] },
+    request: { status: "REJECTED" },
+  } });
+  assert.equal((await explainCase("K7P-2QX", ws)).content[0].text, [
+    "Case code: K7P-2QX",
+    "Product: 2FA API",
+    "When: 2026-12-10 09:30 UTC",
+    "Who: alice@example.com",
+    "Outcome: Denied",
+    "Decided by: Country rule",
+    "What happened: The workspace does not allow requests from this country.",
+    "What to change: Would have passed with a request from TR.",
+    "Approval request: rejected",
+  ].join("\n"));
+});
+
+test("a Touchque Login error page's code says what the person saw, why, what to change and the app, not where they were", async () => {
+  const ws = recordingWs({ case: {
+    kind: "sign_in_error", product: "touchque_login", code: "M4N-8RT", at: "2026-12-10T10:00:00.000Z", externalUsername: null,
+    error: {
+      code: "redirect_uri_mismatch", shown: "This app's sign-in is not set up correctly.", cause: "The app asked to come back to an address it has not registered.",
+      fix: "Add the address to the app's redirect URIs.", app: { id: "c1", name: "Shop" }, clientId: "c1",
+      redirectUri: "https://shop.example.com/cb", registeredRedirectUris: ["https://shop.example.com/callback"],
+    },
+    ip: "203.0.113.9", device: { browser: "Safari" },
+  } });
+  const t = (await explainCase("M4N-8RT", ws)).content[0].text;
+  assert.equal(t, [
+    "Case code: M4N-8RT",
+    "Product: Touchque Login",
+    "When: 2026-12-10 10:00 UTC",
+    "What the person saw: This app's sign-in is not set up correctly.",
+    "What happened: The app asked to come back to an address it has not registered.",
+    "What to change: Add the address to the app's redirect URIs.",
+    "App: Shop (client ID c1)",
+    "Redirect URI sent: https://shop.example.com/cb",
+    "Registered redirect URIs: https://shop.example.com/callback",
+  ].join("\n"));
 });

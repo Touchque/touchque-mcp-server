@@ -2,11 +2,14 @@
 //
 // With REDIS_URL (multi-server contract 2026-12-03) the cache is Redis, shared by
 // every copy of the server: SET mcp:dpop:<sha256(jti)> 1 EX <ttl> NX. The client
-// reconnects forever (at most 5 s apart); while Redis cannot answer, a proof is
-// refused with 503 and never checked against this process's memory.
+// reconnects forever (at most 5 s apart); a check sent while a dropped
+// connection reconnects waits for it (at most 1 s, remote/redisReconnect.js),
+// and while Redis cannot answer, a proof is refused with 503 and never checked
+// against this process's memory.
 // Without REDIS_URL (local development, one process): a Map in memory, as before.
 
 const crypto = require("crypto");
+const { rideOutReconnects, KEEPALIVE_MS } = require("./redisReconnect");
 
 const PREFIX = "mcp:dpop:";
 
@@ -38,11 +41,12 @@ function memoryCache() {
 }
 
 function redisCache(url, { Redis = require("ioredis"), log = console } = {}) {
-  const client = new Redis(url, {
+  const client = rideOutReconnects(new Redis(url, {
     retryStrategy: retryDelay,
     maxRetriesPerRequest: 1,
     enableOfflineQueue: false,
-  });
+    keepAlive: KEEPALIVE_MS,
+  }));
   let lastError = 0;
   client.on("error", (err) => {
     // At most one line every 30 s while it stays down.

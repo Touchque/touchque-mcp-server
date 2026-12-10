@@ -7,7 +7,8 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const REPOS = ['touchque-sso-backend', 'touchque-authenticator-backend', 'touchque-dashboard-backend', 'touchque-mcp-server'];
+// The repository names, and the short names worktrees check them out under.
+const REPOS = ['touchque-sso-backend', 'touchque-authenticator-backend', 'touchque-dashboard-backend', 'touchque-mcp-server', 'sso', 'auth', 'dashbe', 'mcp'];
 const hash = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const own = hash(path.join(__dirname, 'errorTracker.js'));
 const siblings = REPOS.map((r) => path.resolve(__dirname, '../..', r, 'utils/errorTracker.js'))

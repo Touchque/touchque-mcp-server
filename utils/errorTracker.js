@@ -13,6 +13,21 @@
 // which runs apart from the product databases. Nothing here ever waits for the
 // collector or throws into the caller.
 //
+// An event names an account only as resolveActor (or the caller) gives it;
+// it never carries a session hash. A request that sets req.tqNoBody (one whose
+// body is a device-check report) is sent without its body.
+//
+// A request keeps the last Error given to console.error, to the logger or to
+// logged() while it runs: when it then answers 500 or more, that error is
+// filed under the request's code with its own stack, its causes and the place
+// that answered, instead of a stand-in pointing at the answer.
+//
+// A burst of one error sends at most PER_FINGERPRINT_PER_MINUTE events a
+// minute for each organisation or workspace. The codes of the rest still
+// open: they go to the collector in one small 'stubs' event per error,
+// organisation or workspace, and minute, soon after that minute ends (and at
+// once on flush(), before the process stops).
+//
 // This file is byte-identical in touchque-sso-backend, touchque-authenticator-
 // backend, touchque-dashboard-backend and touchque-mcp-server: change it in
 // all four (utils/errorTracker.sync.test.js compares the hash).
@@ -20,6 +35,7 @@
 const crypto = require('crypto');
 const os = require('os');
 const { AsyncLocalStorage } = require('async_hooks');
+const { isNativeError } = require('util').types;
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 // A stored event code (7K2P9QXMA) and how it is shown (7K2-P9Q-XMA).
@@ -52,15 +68,54 @@ const PER_FINGERPRINT_PER_MINUTE = 30;
 const SCOPES_PER_FINGERPRINT = 10;
 const ENRICH_MS = 2000;
 const TICKET_TTL_SEC = 12 * 60 * 60;
+// A warning logged while a request runs waits this long at most for the
+// answer, so a 500 that follows can take it over under the same code.
+const HOLD_MS = 15000;
+const MAX_CAUSES = 3;
+const CAUSE_STACK = 2000;
+// The codes a burst left without an event go out as one 'stubs' event per
+// fingerprint, organisation or workspace, and minute: at most MAX_STUB_CODES
+// codes listed in one (past them only the count), at most MAX_STUBS stubs and
+// MAX_HELD_CODES codes held at once, and a stub leaves STUB_GRACE_MS after its
+// minute is over. The same numbers as the engine's tracker.
+const MAX_STUB_CODES = 1000;
+const MAX_STUBS = 1000;
+const MAX_HELD_CODES = 20000;
+const STUB_GRACE_MS = 2000;
+// One batch to the collector stays under its 512 KB body limit.
+const MAX_BATCH_BYTES = 480 * 1024;
+// flush() sends batch after batch for at most this long.
+const FLUSH_ALL_MS = 4000;
 
 const als = new AsyncLocalStorage();
 const nativeFetch = typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null;
 
+/**
+ * The collector's address and keys, from the environment:
+ *   ERRORS_URL                                the collector
+ *   ERRORS_WRITE_KEY_ID + ERRORS_WRITE_KEY    this sender's key for POST /v1/ingest, named in x-tq-errors-key
+ *   ERRORS_READ_KEY_ID + ERRORS_READ_KEY      the key for every other call (collectorFetch: reads and changes)
+ *   ERRORS_TICKET_SECRET                      signs and checks browser tickets
+ *   ERRORS_INGEST_SECRET                      the shared secret: signs, without a key header, what has no key
+ *                                             of its own set (both id and secret), and the tickets without
+ *                                             ERRORS_TICKET_SECRET
+ */
+function envKeys(env = process.env) {
+  return {
+    url: env.ERRORS_URL || null,
+    secret: env.ERRORS_INGEST_SECRET || null,
+    writeKeyId: env.ERRORS_WRITE_KEY_ID || null,
+    writeKey: env.ERRORS_WRITE_KEY || null,
+    readKeyId: env.ERRORS_READ_KEY_ID || null,
+    readKey: env.ERRORS_READ_KEY || null,
+    ticketSecret: env.ERRORS_TICKET_SECRET || null,
+  };
+}
+
 const cfg = {
   service: 'unknown',
   release: process.env.TQ_RELEASE || process.env.TQ_IMAGE_TAG || null,
-  url: process.env.ERRORS_URL || null,
-  secret: process.env.ERRORS_INGEST_SECRET || null,
+  ...envKeys(),
   env: process.env.NODE_ENV || 'development',
   // resolveOwner(req) may say 'touchque' for a request made in an
   // organisation's name that is Touchque's own (its platform key); an event
@@ -76,6 +131,14 @@ const cfg = {
   routeOf: null,
   log: null,
 };
+
+/**
+ * The machine an event comes from: TQ_HOST_NAME (the VM's name, which a
+ * container's own hostname does not say), else this host's name.
+ */
+function hostName() {
+  return (String(process.env.TQ_HOST_NAME || '').trim() || os.hostname()).slice(0, 100);
+}
 
 // ---------------------------------------------------------------- codes
 
@@ -138,12 +201,12 @@ function readCode(value) {
 
 // Field names never kept (lower-case, without - _ or spaces): the same rules
 // as the request log snapshot (utils/requestSnapshot.js in the authenticator).
-const SECRET_WORD = /(accountnumber|accountno|cardnumber|password|passwd|passphrase|passcode|secret|token|apikey|privatekey|signingkey|masterkey|encryptionkey|credential|signature|cookie|authorization|seed|assertion|attestation|hmac|otp|recoverycode|backupcode|clientdatajson|authenticatordata|userhandle|samlresponse|samlrequest|relaystate|magiclink|resetlink|invitelink|sessionid|nationalid)/;
-const SECRET_END = /(code|codes|key|keys|pin|challenge|response|proof|nonce|sid|jwt|verifier|grant|sealed|magic|dpop|cvv|cvc|iban|ssn|tckn|tcno|rawid|sig|pass|pwd|link|ticket|invitation|invite|devicerisk)$/;
+const SECRET_WORD = /(accountnumber|accountno|cardnumber|password|passwd|passphrase|passcode|secret|token|apikey|privatekey|signingkey|masterkey|encryptionkey|credential|signature|cookie|authorization|seed|assertion|attestation|hmac|otp|recoverycode|backupcode|clientdatajson|authenticatordata|userhandle|samlresponse|samlrequest|relaystate|magiclink|resetlink|invitelink|sessionid|nationalid|biometrics|clientsignals|deviceriskrequestid|devicefingerprint)/;
+const SECRET_END = /(code|codes|key|keys|pin|challenge|response|proof|nonce|sid|jwt|verifier|grant|sealed|magic|dpop|cvv|cvc|iban|ssn|tckn|tcno|rawid|sig|pass|pwd|link|ticket|invitation|invite|devicerisk|hash)$/;
 const PLAIN_CODE = /^(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|P\d{4}|[A-Z]{2,3}|[a-z]{2,3}(?:-[A-Z]{2})?|[a-z][a-z0-9]*(?:_[a-z0-9]+)+)$/;
 const CODE_LIKE = /(code|codes|response)$/;
 // Keys whose value is a case or event code stay readable (codeValue).
-const CASE_FIELD = /^(casecode|errorcode|code)$/;
+const CASE_FIELD = /^(casecode|errorcode|warningcode|code)$/;
 const PHONE_NAME = /(phone|phonenumber|mobile|msisdn|tel|telephone|gsm|cell)$/;
 
 const HEADER_KEEP = new Set(['user-agent', 'origin', 'referer', 'content-type', 'content-length', 'accept', 'accept-language',
@@ -158,10 +221,38 @@ const PEM = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVAT
 const QUERY_SECRET = /([?&#](?:[A-Za-z0-9_.-]*?(?:token|secret|password|passwd|code|key|sig|signature|ticket|assertion|otp|session)[A-Za-z0-9_.-]*)=)[^&#\s"']+/gi;
 const LONG_OPAQUE = /\b[A-Za-z0-9+_-]{40,}={0,2}/g;
 const PHONE = /(\+)(\d)[\d\s().-]{7,}(\d{2})\b/g;
+// A Turkish mobile number written without '+': 0532 123 45 67, 05321234567,
+// 532-123-45-67, (0532) 123 45 67, 90 532…, 0090 532…; never part of a longer
+// run of digits or letters (an id, a time, a version, an event code).
+const PHONE_LOCAL = /(?<![\w.+])(?:00[ .-]?)?(?:90[ .-]?)?(?:\(0?5\d{2}\)|0?[ .-]?5\d{2})[ .-]?\d{3}[ .-]?\d{2}[ .-]?\d{2}(?!\w)/g;
 const IBAN = /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b/g;
 const CARD = /\b\d(?:[ -]?\d){12,18}\b/g;
 const TCKN = /\b[1-9]\d{10}\b/g;
 const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+const ANSI = /\u001b\[[0-9;]*[A-Za-z]/g;
+const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s/:@]+):([^\s/@]+)@/gi;
+// Password hashes in the crypt format ($2b$…, $argon2id$…) and hex digests.
+const CRYPT_HASH = /\$(?:2[abxy]?|argon2(?:id|i|d)|scrypt|pbkdf2[\w-]*|[156])\$[^\s"'`;)}\]]{8,}/g;
+const HEX_DIGEST = /(?<![\w.-])[0-9a-fA-F]{32,}(?!\w)/g;
+// In a stack a hex run next to a / is a path, kept.
+const HEX_DIGEST_STACK = /(?<![\w./\\-])[0-9a-fA-F]{32,}(?![\w/\\])/g;
+// key: value, key=value and "key": "value" written inside a text.
+const PAIR_KEY = /(?<![\w$\-/\\])(["'`]?)([A-Za-z_$][\w$-]{0,60})\1[ \t]*(?:=>|[:=])[ \t]*/g;
+// A one-time, recovery or backup code written after its name in a sentence
+// ("OTP 482913 expired", "kodunuz: 482913"): masked when it has a digit or is
+// written in groups (ABCDE-FGHJK).
+const SECRET_PHRASE = /(?<![A-Za-z0-9ğüşıöçĞÜŞİÖÇ])(otp|totp|one[- ]time (?:pass)?code|one[- ]time password|(?:recovery|backup|verification|security|sms|2fa|login|sign[- ]in) codes?|pin(?: code)?|passcode|kodunuz|(?:doğrulama|onay|giriş|kurtarma|yedek) kodu?|tek kullanımlık (?:şifre|kod)|şifre(?:niz|si)?|parola(?:nız|sı)?)(\s*[:=]\s*|\s+(?:is\s+|was\s+)?)(["'`]?)([A-Za-z0-9][A-Za-z0-9-]{3,63})\3(?![A-Za-z0-9])/gi;
+// Postgres naming the values of a key: Key (phone)=(05321234567) already exists.
+const PG_KEY = /\bKey \(([^()]{1,200})\)=\(((?:[^()]|\([^()]*\)){0,500})\)/g;
+// A Node error code (ECONNRESET, EAI_AGAIN) under a key named code.
+const NODE_CODE = /^E[A-Z]{2,}(?:_[A-Z]+)*$/;
+// Prisma's "Invalid `prisma.user.create()` invocation" message echoes the
+// call's arguments (an OTP, a recovery code, an address): only the call, where
+// it was made and the reason are kept.
+const PRISMA_CALL = /(?:Invalid|It occurred in the) `[^`\n]{1,200}` invocation/g;
+const STACK_FRAME = /\n {4}at \S/;
+const FRAME_START = /(?:^|\n) {4}at \S/;
+const CONTEXT_LINE = /^\s*(?:→\s*)?\d+(?:\s|$)/;
 
 const MASK = '[masked]';
 
@@ -228,23 +319,175 @@ function cut(text, max) {
 }
 
 /**
- * One string as the tracker may keep it: tokens, keys and secret query values
- * masked; phone numbers, IBANs, card numbers and Turkish ID numbers masked;
- * e-mail addresses kept. `stack: true` keeps long path-like runs (a stack).
+ * A Prisma invocation message cut to the call, where it was made and the
+ * reason: "Invalid `prisma.user.create()` invocation in /app/x.js:5:19:
+ * Unique constraint failed on the fields: (`email`)". The source lines and
+ * arguments Prisma echoes in between are dropped; a stack's frames after the
+ * message stay.
  */
-function maskString(value, max = MAX_STRING, { stack = false } = {}) {
-  let text = String(value);
-  text = text.replace(PEM, MASK).replace(BEARER, (_m, kind) => `${kind} ${MASK}`).replace(JWT, MASK).replace(TQ_KEY, MASK)
-    .replace(QUERY_SECRET, (_m, head) => `${head}${MASK}`);
-  if (!stack) text = text.replace(LONG_OPAQUE, MASK);
-  text = text
+function trimPrisma(text) {
+  if (text.indexOf(' invocation') === -1) return text;
+  PRISMA_CALL.lastIndex = 0;
+  let out = '';
+  let from = 0;
+  let m;
+  for (let n = 0; n < 5 && (m = PRISMA_CALL.exec(text)); n += 1) {
+    const headEnd = m.index + m[0].length;
+    const framesAt = text.slice(headEnd).search(STACK_FRAME);
+    const end = framesAt === -1 ? text.length : headEnd + framesAt;
+    const lines = text.slice(headEnd, end).split('\n');
+    let where = '';
+    let first = 1;
+    if (/^ in\s*$/.test(lines[0]) && lines.length > 1 && /:\d+(?::\d+)?\s*$/.test(lines[1])) {
+      where = ` in ${lines[1].trim()}`;
+      first = 2;
+    } else if (!/^(?: in|:)?\s*$/.test(lines[0])) {
+      lines[0] = lines[0].replace(/^:\s*/, '');
+      first = 0;
+    }
+    // Skipped: the source lines around the call (numbered, the call's line
+    // marked →) and the arguments, which run from the call's line or a line
+    // opening with { or [ to the next empty line.
+    const reason = [];
+    let dump = false;
+    for (const line of lines.slice(first)) {
+      const t = line.trim();
+      if (!t) { dump = false; continue; }
+      if (dump) continue;
+      if (CONTEXT_LINE.test(line)) { if (t[0] === '→') dump = true; continue; }
+      if (t[0] === '{' || t[0] === '[') { dump = true; continue; }
+      if (/^[\s{}[\]()+~?,;-]*$/.test(t)) continue;
+      reason.push(t);
+    }
+    const before = text.slice(from, m.index);
+    const said = reason.slice(0, 8).join(' ');
+    out += `${from === 0 && !before.trim() ? '' : before}${m[0]}${where}${said ? `: ${said.slice(0, 1000)}` : ''}`;
+    from = end;
+    PRISMA_CALL.lastIndex = end;
+  }
+  return from ? out + text.slice(from) : text;
+}
+
+/** Where a value written after a key in a text ends: a quoted string, a bracketed list or object, or a bare word. */
+function pairValueEnd(text, i) {
+  const c = text[i];
+  if (c === '"' || c === "'" || c === '`') {
+    const limit = Math.min(text.length, i + 1001);
+    for (let j = i + 1; j < limit; j += 1) {
+      if (text[j] === '\\') { j += 1; continue; }
+      if (text[j] === c) return j + 1;
+      if (text[j] === '\n') return j;
+    }
+    return limit;
+  }
+  if (c === '[' || c === '{') {
+    const close = c === '[' ? ']' : '}';
+    const limit = Math.min(text.length, i + 2001);
+    let depth = 0;
+    for (let j = i; j < limit; j += 1) {
+      if (text[j] === c) depth += 1;
+      else if (text[j] === close && (depth -= 1) === 0) return j + 1;
+    }
+    const nl = text.indexOf('\n', i);
+    return nl === -1 || nl > limit ? limit : nl;
+  }
+  let j = i;
+  const limit = Math.min(text.length, i + 500);
+  while (j < limit && !/[\s,;)}\]&"'`<>]/.test(text[j])) j += 1;
+  return j;
+}
+
+/** A key's value as it may stay in a text, or null to leave it as written. */
+function pairValue(key, value) {
+  const q = value[0];
+  const quoted = (q === '"' || q === "'" || q === '`') && value.length >= 2 && value[value.length - 1] === q;
+  const inner = quoted ? value.slice(1, -1) : value;
+  if (!inner || inner === MASK || /^(?:null|undefined|true|false|none)$/i.test(inner)) return null;
+  if (PHONE_NAME.test(normName(key))) {
+    if (!/\d{5}/.test(inner.replace(/[\s().-]/g, ''))) return null;
+    const shown = inner.length > 4 ? `${inner.slice(0, 3)}${'•'.repeat(Math.max(3, inner.length - 5))}${inner.slice(-2)}` : MASK;
+    return quoted ? `${q}${shown}${q}` : shown;
+  }
+  if (NODE_CODE.test(inner)) return null;
+  if (!secretName(key, /^-?(?:0|[1-9]\d{0,14})$/.test(inner) ? Number(inner) : inner)) return null;
+  return quoted ? `${q}${MASK}${q}` : MASK;
+}
+
+/** key: value, key=value and "key": "value" inside a text: a secret key's value masked, a phone key's shortened. */
+function maskPairs(text) {
+  PAIR_KEY.lastIndex = 0;
+  let out = '';
+  let from = 0;
+  let m;
+  while ((m = PAIR_KEY.exec(text))) {
+    const norm = normName(m[2]);
+    if (!SECRET_WORD.test(norm) && !SECRET_END.test(norm) && !PHONE_NAME.test(norm)) continue;
+    const start = m.index + m[0].length;
+    if (/[=:!<>]/.test(text[start] || '')) continue;
+    const end = pairValueEnd(text, start);
+    if (end <= start) continue;
+    const shown = pairValue(m[2], text.slice(start, end));
+    if (shown === null) continue;
+    out += text.slice(from, start) + shown;
+    from = end;
+    PAIR_KEY.lastIndex = end;
+  }
+  return from ? out + text.slice(from) : text;
+}
+
+function maskPgKey(m, columns) {
+  const named = columns.split(',').some((c) => {
+    const col = c.trim().replace(/^"|"$/g, '');
+    return secretName(col, 'x') || PHONE_NAME.test(normName(col));
+  });
+  return named ? `Key (${columns})=(${MASK})` : m;
+}
+
+function maskLocalPhone(m) {
+  const digits = m.replace(/\D/g, '');
+  return `${digits[0]}${'•'.repeat(digits.length - 3)}${digits.slice(-2)}`;
+}
+
+function maskPhrase(m, name, sep, q, value) {
+  return /\d/.test(value) || /^[A-Z0-9]+(?:-[A-Z0-9]+)+$/.test(value) ? `${name}${sep}${q}${MASK}${q}` : m;
+}
+
+function maskText(text, stack) {
+  let out = text.replace(PEM, MASK).replace(BEARER, (_m, kind) => `${kind} ${MASK}`).replace(JWT, MASK).replace(TQ_KEY, MASK)
+    .replace(QUERY_SECRET, (_m, head) => `${head}${MASK}`).replace(URL_CREDENTIALS, (_m, scheme, user) => `${scheme}${user}:${MASK}@`);
+  out = maskPairs(out).replace(PG_KEY, maskPgKey).replace(SECRET_PHRASE, maskPhrase).replace(CRYPT_HASH, MASK)
+    .replace(stack ? HEX_DIGEST_STACK : HEX_DIGEST, MASK);
+  if (!stack) out = out.replace(LONG_OPAQUE, MASK);
+  return out
     .replace(PHONE, (m, plus, first, last) => {
       const digits = m.replace(/\D/g, '');
       return digits.length < 9 || digits.length > 15 ? m : `${plus}${first}${'•'.repeat(Math.max(3, digits.length - 3))}${last}`;
     })
+    .replace(PHONE_LOCAL, maskLocalPhone)
     .replace(IBAN, (m) => { const c = m.replace(/ /g, ''); return `${c.slice(0, 4)}${'•'.repeat(Math.max(3, c.length - 8))}${c.slice(-4)}`; })
     .replace(CARD, (m) => { const d = m.replace(/\D/g, ''); return d.length < 13 || d.length > 19 || !luhn(d) ? m : `${'•'.repeat(d.length - 4)}${d.slice(-4)}`; })
     .replace(TCKN, (m) => (validTckn(m) ? `${m.slice(0, 2)}•••••••${m.slice(-2)}` : m));
+}
+
+/**
+ * One string as the tracker may keep it: tokens, keys, secret query values and
+ * the values of secret-named keys written in it (otp: 482913) masked, and
+ * one-time, recovery and backup codes named in a sentence; password hashes and
+ * hex digests masked; a Prisma call's echoed arguments dropped; phone numbers
+ * (with or without '+'), IBANs, card numbers and Turkish ID numbers masked;
+ * e-mail addresses kept. `stack: true` is for a stack: its message is masked
+ * like any text, and its frames keep their long path-like runs.
+ */
+function maskString(value, max = MAX_STRING, { stack = false } = {}) {
+  let text = String(value);
+  if (text.indexOf('\u001b') !== -1) text = text.replace(ANSI, '');
+  text = trimPrisma(text);
+  if (stack) {
+    const at = text.search(FRAME_START);
+    text = at === -1 ? maskText(text, false) : maskText(text.slice(0, at), false) + maskText(text.slice(at), true);
+  } else {
+    text = maskText(text, false);
+  }
   return cut(text, max);
 }
 
@@ -338,14 +581,111 @@ function fingerprintOf(service, type, route, stack, message) {
 
 // ---------------------------------------------------------------- request context
 
+function isError(value) {
+  return value instanceof Error || (value !== null && typeof value === 'object' && isNativeError(value));
+}
+
+/**
+ * An Error logged while a request or a job runs becomes its last logged error
+ * (the one a 5xx answer or a failed run files), with the line that logged it
+ * when that is known; the ones before it are kept by name for that event.
+ */
+function remember(ctx, err, line) {
+  if (!ctx || !isError(err)) return;
+  if (ctx.logged !== err) {
+    if (ctx.logged) {
+      ctx.earlier = (ctx.earlier || []).filter((e) => e !== err && e !== ctx.logged);
+      ctx.earlier.push(ctx.logged);
+      if (ctx.earlier.length > MAX_CAUSES) ctx.earlier.shift();
+    }
+    ctx.logged = err;
+    ctx.line = null;
+  }
+  if (typeof line === 'string' && line.trim()) ctx.line = cut(line, 300);
+}
+
+function noteConsole(args) {
+  try {
+    const ctx = als.getStore();
+    if (!ctx) return;
+    const err = args.find(isError);
+    if (err) {
+      remember(ctx, err, args.find((a) => typeof a === 'string'));
+      return;
+    }
+    // console.error('Sweep failed:', logged(err)): the line around what logged() gave.
+    const given = ctx.loggedText;
+    if (given && given.err === ctx.logged && args.some((a) => typeof a === 'string' && a.includes(given.text))) {
+      ctx.loggedText = null;
+      const line = args.find((a) => typeof a === 'string' && a !== given.text);
+      if (line) ctx.line = cut(line, 300);
+    }
+  } catch { /* the line is still written */ }
+}
+
+// console.error is wrapped (a Proxy, so a test's spy on it still reads as one)
+// to see the Errors given to it; what it prints is unchanged.
+const ownConsoles = new WeakSet();
+function hookConsole() {
+  try {
+    const current = console.error;
+    if (typeof current !== 'function' || ownConsoles.has(current)) return;
+    const hooked = new Proxy(current, {
+      apply(target, self, args) {
+        noteConsole(args);
+        return Reflect.apply(target, self, args);
+      },
+    });
+    ownConsoles.add(hooked);
+    console.error = hooked;
+  } catch { /* the console stays as it is */ }
+}
+hookConsole();
+
+/**
+ * For a log line that prints only an error's message:
+ * console.error('Sweep failed:', errorTracker.logged(err)). Keeps err as the
+ * current request's or job's last logged error (a 500 or a failed run that
+ * follows files its stack, and the line that printed it) and returns its
+ * message on one masked line, never an HTTP client's config or the arguments
+ * Prisma echoes. Never throws; a value that is not an Error gives its masked
+ * String().
+ */
+function logged(err) {
+  try {
+    const ctx = als.getStore();
+    const own = Boolean(ctx) && isError(err);
+    if (own) remember(ctx, err);
+    const text = maskString(isError(err) ? String(err.message || err.name || 'Error') : String(err), 1000).replace(/\s*[\r\n]+\s*/g, ' ');
+    if (own) ctx.loggedText = { err, text };
+    return text;
+  } catch {
+    return 'error';
+  }
+}
+
+/** The response is done: a warning it held goes out. */
+function ended(ctx) {
+  if (ctx.finished) return;
+  ctx.finished = true;
+  if (ctx.held) {
+    ctx.held.hold = false;
+    ctx.held = null;
+    schedule();
+  }
+}
+
 /**
  * Express middleware: the request id (a valid incoming X-Request-Id or a new
  * rq_…), the X-Request-Id answer header, the start time, and a context the
- * automatic steps (database queries, outgoing calls) are written into. Mount it
- * after the body parsers.
+ * automatic steps (database queries, outgoing calls) and logged errors are
+ * written into. Mount it after the body parsers. A second one on the same
+ * request keeps the first context.
  */
 function requestId() {
   return function tqRequestId(req, res, next) {
+    if (req._tq) return als.run(req._tq, next);
+    hookConsole();
     const incoming = req.headers && req.headers['x-request-id'];
     const id = typeof incoming === 'string' && REQUEST_ID_RE.test(incoming) ? incoming : `rq_${randomChars(16).toLowerCase()}`;
     req.id = id;
@@ -353,13 +693,18 @@ function requestId() {
     const ctx = { req, steps: [] };
     req._tq = ctx;
     try { res.setHeader('X-Request-Id', id); } catch { /* headers already sent */ }
+    if (res && typeof res.once === 'function') {
+      const done = () => ended(ctx);
+      res.once('finish', done);
+      res.once('close', done);
+    }
     als.run(ctx, next);
   };
 }
 
 function currentRequest() {
   const ctx = als.getStore();
-  return ctx ? ctx.req : null;
+  return (ctx && ctx.req) || null;
 }
 
 function addStep(ctx, label, startedAt, ok) {
@@ -471,7 +816,7 @@ function requestPart(req) {
     path: maskString(rawPath, 500),
     query: req.query && Object.keys(req.query).length ? maskValue(req.query) : undefined,
     headers: maskHeaders(headers),
-    body: maskBody(req.body, headers['content-type']),
+    body: req.tqNoBody ? undefined : maskBody(req.body, headers['content-type']),
     bodyBytes: Number(headers['content-length']) || undefined,
     ip: req.ip || (req.socket && req.socket.remoteAddress) || null,
     userAgent: headers['user-agent'] ? cut(headers['user-agent'], 400) : null,
@@ -482,12 +827,29 @@ function requestPart(req) {
   };
 }
 
+/** The actor an event names: the one given, else resolveActor's; never with a session hash. */
+function actorFor(given, r) {
+  const actor = given || (r && cfg.resolveActor ? safe(() => cfg.resolveActor(r)) : null) || undefined;
+  return withoutSessionHash(actor);
+}
+
+function withoutSessionHash(actor) {
+  if (!actor || typeof actor !== 'object' || !Object.prototype.hasOwnProperty.call(actor, 'sessionHash')) return actor;
+  const out = {};
+  for (const [k, v] of Object.entries(actor)) if (k !== 'sessionHash') out[k] = v;
+  return out;
+}
+
 function errorPart(err, extra) {
-  const e = err instanceof Error ? err : new Error(typeof err === 'string' ? err : safe(() => JSON.stringify(err), 'Unknown error'));
+  const e = isError(err) ? err : new Error(typeof err === 'string' ? err : safe(() => JSON.stringify(err), 'Unknown error'));
   const cause = [];
   let c = e.cause;
-  while (c && cause.length < 3) {
-    cause.push({ type: (c && c.name) || typeof c, message: maskString((c && c.message) || String(c), 500) });
+  while (c && cause.length < MAX_CAUSES) {
+    cause.push({
+      type: cut((c && c.name) || typeof c, 100),
+      message: maskString((c && c.message) || safe(() => String(c), ''), 500),
+      stack: typeof c.stack === 'string' ? maskString(c.stack, CAUSE_STACK, { stack: true }) : undefined,
+    });
     c = c && c.cause;
   }
   const status = Number(extra.status || e.status || e.statusCode) || undefined;
@@ -502,12 +864,22 @@ function errorPart(err, extra) {
   };
 }
 
+// What goes first when an event is over MAX_EVENT_BYTES, in order.
+const SHRINK = [
+  (e) => { if (e.request) delete e.request.body; },
+  (e) => { if (e.response) delete e.response.body; },
+  (e) => { delete e.steps; },
+  (e) => { if (e.request) delete e.request.query; },
+  (e) => { if (e.error && Array.isArray(e.error.cause)) e.error.cause = e.error.cause.map(({ stack, ...c }) => c); },
+  (e) => { if (e.data) delete e.data.answeredAt; },
+  (e) => { if (e.error) delete e.error.stack; },
+];
+
 function shrink(event) {
   let text = JSON.stringify(event);
   if (text.length <= MAX_EVENT_BYTES) return event;
-  const drop = [['request', 'body'], ['response', 'body'], ['steps'], ['request', 'query'], ['error', 'stack']];
-  for (const p of drop) {
-    if (p.length === 1) delete event[p[0]]; else if (event[p[0]]) delete event[p[0]][p[1]];
+  for (const drop of SHRINK) {
+    drop(event);
     event.truncated = true;
     text = JSON.stringify(event);
     if (text.length <= MAX_EVENT_BYTES) return event;
@@ -524,8 +896,8 @@ const recent = new Map();
 // burst does not drop another's. Past SCOPES_PER_FINGERPRINT organisations of
 // one fingerprint in a minute, the next ones count with the events that name
 // none, so requests naming made-up organisations cannot multiply the
-// allowance. The rest still get a code, and the first event of the next
-// minute says how many were left out.
+// allowance. The rest still get a code, which that minute's 'stubs' event
+// lists (holdDropped). → { drop, minute }
 function throttled(fingerprint, actor) {
   const minute = Math.floor(Date.now() / 60000);
   let scope = (actor && (actor.orgId || actor.workspaceId)) || '-';
@@ -539,17 +911,119 @@ function throttled(fingerprint, actor) {
     }
   }
   const key = `${fingerprint}|${scope}`;
-  let entry = recent.get(key);
+  const entry = recent.get(key);
   if (!entry || entry.minute !== minute) {
-    const carried = entry ? entry.suppressed : 0;
     if (recent.size >= 5000) recent.clear();
-    entry = { minute, count: 1, suppressed: 0 };
-    recent.set(key, entry);
-    return { drop: false, suppressed: carried };
+    recent.set(key, { minute, count: 1 });
+    return { drop: false, minute };
   }
   entry.count += 1;
-  if (entry.count > PER_FINGERPRINT_PER_MINUTE) { entry.suppressed += 1; return { drop: true, suppressed: 0 }; }
-  return { drop: false, suppressed: 0 };
+  return { drop: entry.count > PER_FINGERPRINT_PER_MINUTE, minute };
+}
+
+// ---------------------------------------------------------------- stubs
+
+// The codes the throttle left without an event, by minute, fingerprint and
+// the organisation or workspace the event named: its own, not the throttle's
+// shared count, so an organisation past SCOPES_PER_FINGERPRINT still gets a
+// stub that names it and can open those codes.
+const stubs = new Map();
+let heldCodes = 0;
+let stubTimer = null;
+const SEVERITY_RANK = { warning: 1, error: 2, fatal: 3 };
+
+/** The organisation and workspace an event names, without the rest of its actor (never a user); null for none. */
+function stubScope(actor) {
+  if (!actor || typeof actor !== 'object') return null;
+  const scope = {};
+  for (const k of ['orgId', 'workspaceId']) {
+    const v = actor[k];
+    if ((typeof v === 'string' && v) || (typeof v === 'number' && Number.isSafeInteger(v))) scope[k] = cut(String(v), 128);
+  }
+  return Object.keys(scope).length ? scope : null;
+}
+
+/**
+ * Keeps the code of an event the throttle left out, for its minute's stub:
+ * one per fingerprint, organisation or workspace (the event's own) and
+ * minute. describe() gives a new stub its owner, product and error. When
+ * MAX_STUBS are held, the code counts with this error's stub of that minute
+ * that names no one, if there is one. Only while events are sent; never throws.
+ */
+function holdDropped(code, fingerprint, minute, actor, severity, describe) {
+  try {
+    if (!active()) return;
+    const scope = stubScope(actor);
+    const key = `${minute}|${fingerprint}|${scope ? `${scope.orgId || ''}|${scope.workspaceId || ''}` : '-'}`;
+    let stub = stubs.get(key);
+    if (!stub) {
+      if (stubs.size >= MAX_STUBS) releaseStubs(false);
+      if (stubs.size >= MAX_STUBS) {
+        stub = stubs.get(`${minute}|${fingerprint}|-`);
+        if (!stub) return;
+      } else {
+        const d = describe();
+        stub = { minute, fingerprint, scope, owner: d.owner, product: d.product, severity, error: d.error, codes: [], suppressed: 0 };
+        stubs.set(key, stub);
+        scheduleStubs();
+      }
+    }
+    if ((SEVERITY_RANK[severity] || 0) > (SEVERITY_RANK[stub.severity] || 0)) stub.severity = severity;
+    stub.suppressed += 1;
+    if (stub.codes.length < MAX_STUB_CODES && heldCodes < MAX_HELD_CODES) {
+      stub.codes.push(code);
+      heldCodes += 1;
+    }
+  } catch { /* the code was still given */ }
+}
+
+/** A held stub as its 'stubs' event (under 16 KB: 1,000 codes, a 500-character message). */
+function stubEvent(stub) {
+  return {
+    v: 1,
+    kind: 'stubs',
+    code: newCode(),
+    owner: stub.owner,
+    product: stub.product,
+    service: cfg.service,
+    release: cfg.release,
+    host: hostName(),
+    env: cfg.env,
+    severity: stub.severity,
+    occurredAt: new Date(stub.minute * 60000).toISOString(),
+    fingerprint: stub.fingerprint,
+    droppedCodes: stub.codes,
+    suppressed: stub.suppressed,
+    actor: stub.scope || undefined,
+    error: stub.error,
+  };
+}
+
+/**
+ * Queues the stub of every minute that ended STUB_GRACE_MS ago or more, while
+ * the queue has room (a stub waits rather than push an event out). all: every
+ * stub now, the current minute's too, whatever the queue holds (flush()).
+ */
+function releaseStubs(all) {
+  const now = Date.now();
+  for (const [key, stub] of stubs) {
+    if (!all && (stub.minute + 1) * 60000 + STUB_GRACE_MS > now) continue;
+    if (!all && queue.length >= MAX_QUEUE) break;
+    stubs.delete(key);
+    heldCodes -= stub.codes.length;
+    enqueue(stubEvent(stub));
+  }
+  if (!stubs.size && stubTimer) { clearTimeout(stubTimer); stubTimer = null; }
+}
+
+function scheduleStubs() {
+  if (stubTimer || !stubs.size) return;
+  stubTimer = setTimeout(() => {
+    stubTimer = null;
+    try { releaseStubs(false); } catch { /* the next minute tries again */ }
+    scheduleStubs();
+  }, 60000 - (Date.now() % 60000) + STUB_GRACE_MS);
+  if (stubTimer.unref) stubTimer.unref();
 }
 
 /** 'touchque' when the caller or resolveOwner says so; the collector decides the rest. */
@@ -563,27 +1037,52 @@ function productOf(given, r) {
   return typeof product === 'string' && PRODUCT_RE.test(product) ? product : undefined;
 }
 
+/** The queued item of a code, while it has not been sent. */
+function queued(code) {
+  for (let i = queue.length - 1; i >= 0; i -= 1) if (queue[i].event.code === code) return queue[i];
+  return null;
+}
+
 /**
  * Records an error and returns its shown code (7K2-P9Q-XMA). Never throws.
  * extra: { status, errorCode, severity: 'error'|'fatal'|'warning', kind, owner,
  *          product, responseBody, actor, data }
+ * One request has one code: a later error of a request that already has one
+ * gives that code back. A warning of the request that has not been sent yet
+ * (a logged error) becomes the error, under the same code. A crash is always
+ * its own event.
  */
 function capture(err, req, extra = {}) {
   let code = null;
   try {
     const ctx = als.getStore();
     const r = req || (ctx && ctx.req) || null;
+    const rctx = (r && r._tq) || null;
     const severity = extra.severity || 'error';
-    if (r && r._tqCode && (r._tqSeverity !== 'warning' || severity === 'warning')) return formatCode(r._tqCode);
-    code = newCode();
-    if (r) { r._tqCode = code; r._tqSeverity = severity; }
+    if (severity === 'warning' && rctx) remember(rctx, err);
+    let upgrade = null;
+    let warned = null;
+    if (r && r._tqCode && severity !== 'fatal') {
+      if (r._tqSeverity !== 'warning' || severity === 'warning') return formatCode(r._tqCode);
+      upgrade = queued(r._tqCode);
+      if (!upgrade) warned = r._tqCode;
+    }
+    code = upgrade ? upgrade.event.code : newCode();
+    if (r && !(severity === 'fatal' && r._tqCode)) { r._tqCode = code; r._tqSeverity = severity; }
+    if (ctx && ctx.job && !r && severity !== 'warning') ctx.captured = { err, code };
     const error = errorPart(err, extra);
     const request = r ? requestPart(r) : undefined;
     const fingerprint = fingerprintOf(cfg.service, error.type, request && request.route, error.stack, error.message);
-    const actor = extra.actor || (r && cfg.resolveActor ? safe(() => cfg.resolveActor(r)) : null) || undefined;
-    const gate = throttled(fingerprint, actor);
-    if (gate.drop) return formatCode(code);
-    const steps = (r && r._tq && r._tq.steps) || (ctx && ctx.steps) || [];
+    const actor = actorFor(extra.actor, r);
+    const gate = upgrade ? { drop: false } : throttled(fingerprint, actor);
+    if (gate.drop) {
+      holdDropped(code, fingerprint, gate.minute, actor, severity, () => ({
+        owner: ownerOf(extra.owner, r), product: productOf(extra.product, r), error: { type: error.type, message: cut(error.message, 500) },
+      }));
+      return formatCode(code);
+    }
+    const steps = (rctx && rctx.steps) || (ctx && ctx.steps) || [];
+    const data = { ...(upgrade && upgrade.event.data), ...(warned ? { warningCode: formatCode(warned) } : {}), ...extra.data };
     const event = shrink({
       v: 1,
       code,
@@ -591,7 +1090,7 @@ function capture(err, req, extra = {}) {
       product: productOf(extra.product, r),
       service: cfg.service,
       release: cfg.release,
-      host: os.hostname(),
+      host: hostName(),
       env: cfg.env,
       kind: extra.kind || (severity === 'fatal' ? 'crash' : 'server'),
       severity,
@@ -602,10 +1101,16 @@ function capture(err, req, extra = {}) {
       response: extra.responseBody !== undefined || extra.status ? { status: extra.status || error.status, body: extra.responseBody !== undefined ? maskSmall(extra.responseBody, MAX_RESPONSE_BYTES) : undefined } : undefined,
       actor,
       steps: steps.length ? steps.slice(-MAX_STEPS) : undefined,
-      data: extra.data ? maskValue(extra.data) : undefined,
-      suppressed: gate.suppressed || undefined,
+      data: Object.keys(data).length ? maskValue(data) : undefined,
     });
-    enqueue(event);
+    if (upgrade) {
+      upgrade.event = event;
+      upgrade.hold = false;
+      if (rctx && rctx.held === upgrade) rctx.held = null;
+      schedule();
+    } else {
+      enqueue(event, severity === 'warning' && rctx && !rctx.finished ? rctx : null);
+    }
   } catch (e) {
     try { if (cfg.log) cfg.log('errorTracker: capture failed', e && e.message); } catch { /* never throw */ }
   }
@@ -635,9 +1140,14 @@ function reference(req, what = {}) {
     };
     const request = r ? { ...requestPart(r), body: undefined, bodyBytes: undefined } : undefined;
     const fingerprint = fingerprintOf(cfg.service, error.type, request && request.route, null, error.code || error.message);
-    const actor = what.actor || (r && cfg.resolveActor ? safe(() => cfg.resolveActor(r)) : null) || undefined;
+    const actor = actorFor(what.actor, r);
     const gate = throttled(fingerprint, actor);
-    if (gate.drop) return formatCode(code);
+    if (gate.drop) {
+      holdDropped(code, fingerprint, gate.minute, actor, 'warning', () => ({
+        owner: ownerOf(what.owner, r), product: productOf(what.product, r), error: { type: error.type, message: cut(error.message, 500) },
+      }));
+      return formatCode(code);
+    }
     const steps = (r && r._tq && r._tq.steps) || (ctx && ctx.steps) || [];
     enqueue(shrink({
       v: 1,
@@ -646,7 +1156,7 @@ function reference(req, what = {}) {
       product: productOf(what.product, r),
       service: cfg.service,
       release: cfg.release,
-      host: os.hostname(),
+      host: hostName(),
       env: cfg.env,
       kind: 'reference',
       severity: 'warning',
@@ -658,7 +1168,6 @@ function reference(req, what = {}) {
       actor,
       steps: steps.length ? steps.slice(-MAX_STEPS) : undefined,
       data: what.data ? maskValue(what.data) : undefined,
-      suppressed: gate.suppressed || undefined,
     }));
   } catch (e) {
     try { if (cfg.log) cfg.log('errorTracker: reference failed', e && e.message); } catch { /* never throw */ }
@@ -668,79 +1177,314 @@ function reference(req, what = {}) {
 
 /**
  * Express middleware, mounted before the routes: any answer with status 500 or
- * more gets a code (caseCode) and the request id in its JSON body. An answer
- * the error handler already captured reuses that code; a controller's own
- * res.status(500).json(...) is captured here with the body it sent.
+ * more gets a code. A JSON body (res.json, or a JSON object sent as text with
+ * res.send) carries it as caseCode with the request id; a JSON-RPC answer
+ * carries them in error.data, since nothing may be added at its top. An answer
+ * the error handler already captured reuses that code. Otherwise the error the
+ * request logged last is filed under the code, else a stand-in naming the
+ * answer. Any other 5xx (text, res.end) is filed when the answer is done.
  */
 function answer500() {
   return function tqAnswer500(req, res, next) {
-    const json = res.json.bind(res);
-    res.json = function tqJson(body) {
-      try {
-        if (res.statusCode >= 500 && body && typeof body === 'object' && !Array.isArray(body)) {
-          let next = body;
-          if (!body.caseCode) {
-            const code = req._tqCode && req._tqSeverity !== 'warning'
-              ? formatCode(req._tqCode)
-              : capture(answeredError(body, res.statusCode), req, { status: res.statusCode, responseBody: body, errorCode: typeof body.error === 'string' ? body.error : undefined });
-            next = { ...next, caseCode: code };
+    if (res._tqAnswer500) return next();
+    res._tqAnswer500 = true;
+    if (typeof res.json === 'function') {
+      const json = res.json.bind(res);
+      res.json = function tqJson(body, ...rest) {
+        try {
+          if (res.statusCode >= 500 && body && typeof body === 'object' && !Array.isArray(body)) {
+            res._tqAnswered = true;
+            return json(codedBody(req, res, body), ...rest);
           }
-          if (!next.requestId && req.id) next = { ...next, requestId: req.id };
-          return json(next);
-        }
-      } catch { /* answer as asked */ }
-      return json(body);
-    };
+        } catch { /* answer as asked */ }
+        return json(body, ...rest);
+      };
+    }
+    if (typeof res.send === 'function') {
+      const send = res.send.bind(res);
+      res.send = function tqSend(body, ...rest) {
+        try {
+          if (res.statusCode >= 500 && !res._tqAnswered && (body === undefined || typeof body !== 'object' || Buffer.isBuffer(body))) {
+            const parsed = typeof body === 'string' ? jsonObjectIn(body) : null;
+            if (parsed) {
+              res._tqAnswered = true;
+              const coded = codedBody(req, res, parsed);
+              if (coded !== parsed) return send(JSON.stringify(coded), ...rest);
+            } else if (!res._tqSite) {
+              res._tqSite = answeredError(null, res.statusCode);
+              res._tqBody = body;
+            }
+          }
+        } catch { /* answer as asked */ }
+        return send(body, ...rest);
+      };
+    }
+    if (typeof res.once === 'function') res.once('finish', () => answeredUncoded(req, res));
     next();
   };
 }
 
+/**
+ * The stand-in for a 5xx answer no logged error explains: AnsweredWith5xx,
+ * the answer's message, and the stack of the code that sent it (this file's
+ * own frames left out).
+ */
 function answeredError(body, status) {
-  const message = typeof body.message === 'string' ? body.message : typeof body.error === 'string' ? body.error : `HTTP ${status}`;
+  const message = body && typeof body.message === 'string' ? body.message : body && typeof body.error === 'string' ? body.error : `HTTP ${status}`;
   const err = new Error(message);
   err.name = 'AnsweredWith5xx';
+  const lines = String(err.stack || '').split('\n').filter((l) => /^\s+at /.test(l) && !l.includes(__filename));
+  err.stack = [`${err.name}: ${message}`, ...lines].join('\n');
   return err;
 }
 
-/** Called by the logger for logger.error(…, err): a handled error, kept as a warning. */
+/** A JSON object sent as text, or null. */
+function jsonObjectIn(text) {
+  if (text.length > 1024 * 1024 || !/^\s*\{/.test(text)) return null;
+  const value = safe(() => JSON.parse(text));
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+/** A 5xx JSON body with its code and request id: at its top, or in error.data for JSON-RPC. */
+function codedBody(req, res, body) {
+  if (body.jsonrpc !== undefined) {
+    const err = body.error;
+    const fits = err && typeof err === 'object' && !Array.isArray(err);
+    const data = fits ? err.data : undefined;
+    if (data && typeof data === 'object' && data.caseCode) return body;
+    const caseCode = answerCode(req, res, body);
+    if (!fits || (data !== undefined && (data === null || typeof data !== 'object' || Array.isArray(data)))) return body;
+    const own = { ...(data || {}), caseCode };
+    if (!own.requestId && req.id) own.requestId = req.id;
+    return { ...body, error: { ...err, data: own } };
+  }
+  let out = body;
+  if (!body.caseCode) out = { ...out, caseCode: answerCode(req, res, body) };
+  if (!out.requestId && req.id) out = { ...out, requestId: req.id };
+  return out;
+}
+
+/** The code of a 5xx answer: the request's error code, else a new event (answeredWith). */
+function answerCode(req, res, body) {
+  if (req._tqCode && req._tqSeverity !== 'warning') return formatCode(req._tqCode);
+  const status = res.statusCode;
+  const errorCode = typeof body.error === 'string' ? body.error : undefined;
+  return answeredWith(req, answeredError(body, status), { status, responseBody: body, errorCode });
+}
+
+/** A 5xx that went out without a code (text, res.end): its event, filed when the answer is done. */
+function answeredUncoded(req, res) {
+  try {
+    if (res.statusCode < 500 || res._tqAnswered) return;
+    if (req._tqCode && req._tqSeverity !== 'warning') return;
+    const status = res.statusCode;
+    let site = res._tqSite;
+    if (!site) {
+      site = new Error(`HTTP ${status}`);
+      site.name = 'AnsweredWith5xx';
+      site.stack = `${site.name}: ${site.message}`;
+    }
+    answeredWith(req, site, { status, responseBody: res._tqBody });
+  } catch { /* never throw */ }
+}
+
+/**
+ * Files a 5xx answer: the error this request logged last, with its own stack,
+ * data.answered (the status) and data.answeredAt (where the answer was sent),
+ * so both places are there if the logged error was not the one; else the
+ * stand-in `site`.
+ */
+function answeredWith(req, site, extra) {
+  const ctx = req._tq;
+  const err = ctx && ctx.logged;
+  if (!err) return capture(site, req, extra);
+  const data = { answered: extra.status };
+  if (ctx.line) data.log = ctx.line;
+  const at = siteOf(site);
+  if (at) data.answeredAt = at;
+  const earlier = (ctx.earlier || []).filter((e) => e !== err);
+  if (earlier.length) data.alsoLogged = earlier.map((e) => ({ type: cut(e.name || 'Error', 100), message: maskString(e.message || '', 300) }));
+  return capture(err, req, { ...extra, errorCode: err.code ? undefined : extra.errorCode, data });
+}
+
+/** The app frames of where an answer was sent (packages and Node's own left out). */
+function siteOf(err) {
+  const lines = String((err && err.stack) || '').split('\n')
+    .filter((l) => /^\s+at /.test(l) && !l.includes(__filename) && !/node_modules|\(node:|\(internal\/|at node:/.test(l));
+  return lines.length ? maskString(lines.slice(0, 6).map((l) => `    ${l.trim()}`).join('\n'), CAUSE_STACK, { stack: true }) : undefined;
+}
+
+/**
+ * Called by the logger for logger.error(…, err): a handled error, kept as a
+ * warning, and the request's last logged error. While the request runs the
+ * warning waits for its answer (HOLD_MS at most): a 5xx answer turns it into
+ * that error under the same code. In a job's run it is no warning of its own:
+ * the run is failed and files it once when it ends (trackJob).
+ */
 function noteLogged(args) {
   try {
-    const err = Array.isArray(args) ? args.find((a) => a instanceof Error) : null;
-    if (!err || err.__tqNoted) return;
-    Object.defineProperty(err, '__tqNoted', { value: true });
+    const err = Array.isArray(args) ? args.find(isError) : null;
+    if (!err) return;
     const msg = args.find((a) => typeof a === 'string');
+    const ctx = als.getStore();
+    if (ctx) remember(ctx, err, msg);
+    if (ctx && ctx.job) return;
+    if (err.__tqNoted) return;
+    Object.defineProperty(err, '__tqNoted', { value: true });
     capture(err, null, { severity: 'warning', data: msg ? { log: cut(msg, 300) } : undefined });
   } catch { /* never throw */ }
 }
 
-/** uncaughtException / unhandledRejection: a fatal event, also written to stdout at once. */
-function installProcessHooks() {
+// ---------------------------------------------------------------- jobs
+
+/** A job's name as the collector takes it: a-z, 0-9 and . _ : -, 80 characters at most. */
+function jobName(name) {
+  return String(name || '').toLowerCase().replace(/[^a-z0-9._:-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'job';
+}
+
+/** This process's role (TQ_ROLE: all, web, worker) as the collector takes it; null when it is not set. */
+function workerRole() {
+  return String(process.env.TQ_ROLE || '').trim().toLowerCase().replace(/[^a-z0-9._:-]+/g, '-').slice(0, 40) || null;
+}
+
+/**
+ * A scheduled job, tracked: trackJob('sso:invite-email-sweep', { schedule:
+ * '17 * * * *' } or { everySec: 60 }, fn) → an async function for node-cron
+ * or a timer that runs fn and never throws. Each run has a context of its own
+ * (its steps: database queries, outgoing calls). An Error given to
+ * console.error, the logger or logged() during the run, or thrown by fn, makes
+ * the run a failure, filed once: the thrown error, else the last one logged,
+ * with the line that logged it, the others by name and data.job (an error fn
+ * captured itself is that failure). Then one 'jobrun' event says when the run
+ * started, how long it took, whether it worked and its failure's code.
+ */
+function trackJob(name, options, fn) {
+  if (typeof options === 'function' && fn === undefined) { fn = options; options = {}; }
+  const { schedule = null, everySec = null } = options || {};
+  const every = Number(everySec);
+  const job = {
+    name: jobName(name),
+    schedule: typeof schedule === 'string' && schedule.trim() && schedule.trim().length <= 40 ? schedule.trim() : null,
+    everySec: Number.isFinite(every) && every >= 1 && every <= 400 * 86400 ? Math.round(every) : null,
+  };
+  return async function trackedJob(...args) {
+    const ctx = { job: job.name, steps: [] };
+    const startedAt = Date.now();
+    let threw = false;
+    let thrown;
+    try {
+      hookConsole();
+      await als.run(ctx, () => fn(...args));
+    } catch (err) {
+      threw = true;
+      thrown = err;
+    }
+    try {
+      als.run(ctx, () => jobRun(job, ctx, startedAt, threw, thrown));
+    } catch { /* a run never throws */ }
+  };
+}
+
+/** A run that ended: its failure filed once (trackJob), then its 'jobrun' event. */
+function jobRun(job, ctx, startedAt, threw, thrown) {
+  const failed = threw || Boolean(ctx.logged) || Boolean(ctx.captured);
+  let errorCode = null;
+  if (failed) {
+    const err = threw ? thrown : ctx.logged;
+    if (ctx.captured && (!err || ctx.captured.err === err)) {
+      errorCode = ctx.captured.code;
+    } else {
+      const data = { job: job.name };
+      if (err === ctx.logged && ctx.line) data.log = ctx.line;
+      const others = [...(ctx.earlier || []), ctx.logged].filter((e) => e && e !== err).slice(-MAX_CAUSES);
+      if (others.length) data.alsoLogged = others.map((e) => ({ type: cut(e.name || 'Error', 100), message: maskString(e.message || '', 300) }));
+      errorCode = parseCode(capture(err, null, { severity: 'error', kind: 'server', owner: 'touchque', data }));
+    }
+  }
+  const finishedAt = Date.now();
+  enqueue({
+    v: 1,
+    kind: 'jobrun',
+    code: newCode(),
+    owner: 'touchque',
+    service: cfg.service,
+    release: cfg.release,
+    host: hostName(),
+    env: cfg.env,
+    occurredAt: new Date(finishedAt).toISOString(),
+    job: {
+      name: job.name,
+      schedule: job.schedule,
+      everySec: job.everySec,
+      startedAt: new Date(startedAt).toISOString(),
+      ms: Math.max(0, finishedAt - startedAt),
+      ok: !failed,
+      errorCode,
+      worker: workerRole(),
+    },
+  });
+}
+
+// ---------------------------------------------------------------- crashes
+
+// After a crash, a process that exits once the event is sent waits this long at most.
+const EXIT_AFTER_MS = 6000;
+let exitOnFatal = false;
+
+/**
+ * An exception nothing caught: a fatal event, also written to stdout at once,
+ * then everything is sent (flush()). exit: the process then ends with code 1,
+ * once that is done or after EXIT_AFTER_MS. → the shown code.
+ */
+function fatal(kind, reason, { exit = false } = {}) {
+  let code = null;
+  try {
+    const err = isError(reason) ? reason : new Error(String(reason));
+    // The process's own handlers log it next: that is not a second event.
+    try { if (!err.__tqNoted) Object.defineProperty(err, '__tqNoted', { value: true }); } catch { /* a frozen error */ }
+    code = capture(err, null, { severity: 'fatal', kind: 'crash', data: { kind } });
+    const item = queued(parseCode(code));
+    if (item) process.stdout.write(`${JSON.stringify({ tq_error_event: item.event })}\n`);
+  } catch { /* the process goes on to its own handling */ }
+  const sent = flush();
+  if (exit) {
+    const stop = () => { try { process.exit(1); } catch { /* already exiting */ } };
+    const timer = setTimeout(stop, EXIT_AFTER_MS);
+    sent.then(() => { clearTimeout(timer); stop(); });
+  }
+  return code;
+}
+
+/**
+ * uncaughtException / unhandledRejection: a fatal event with its code, sent
+ * at once (fatal()). { exit: true } is for a process with no crash handler of
+ * its own (the MCP server): it then ends with code 1 once the event is sent,
+ * as Node ends it without these hooks. Otherwise the process's own handlers
+ * decide what follows; they may await flush() before they exit.
+ */
+function installProcessHooks({ exit = false } = {}) {
+  if (exit) exitOnFatal = true;
   if (process.__tqHooks) return;
   Object.defineProperty(process, '__tqHooks', { value: true });
-  const onFatal = (kind) => (reason) => {
-    try {
-      const err = reason instanceof Error ? reason : new Error(String(reason));
-      // The process's own handlers log it next: that is not a second event.
-      if (!err.__tqNoted) Object.defineProperty(err, '__tqNoted', { value: true });
-      const code = capture(err, null, { severity: 'fatal', kind: 'crash', data: { kind } });
-      const last = queue.length ? queue[queue.length - 1].event : null;
-      if (last) process.stdout.write(`${JSON.stringify({ tq_error_event: last })}\n`);
-      flush().catch(() => {});
-      return code;
-    } catch { return null; }
-  };
-  process.on('uncaughtException', onFatal('uncaughtException'));
-  process.on('unhandledRejection', onFatal('unhandledRejection'));
+  process.on('uncaughtException', (reason) => fatal('uncaughtException', reason, { exit: exitOnFatal }));
+  process.on('unhandledRejection', (reason) => fatal('unhandledRejection', reason, { exit: exitOnFatal }));
 }
 
 // ---------------------------------------------------------------- sending
 
 const queue = [];
 let timer = null;
-let sending = false;
+let draining = null;
+// _reset() starts a new generation: a send still going from before puts nothing back.
+let generation = 0;
 let backoff = 0;
 let refusedWarnedAt = 0;
 const REFUSED_WARN_MS = 10 * 60 * 1000;
+
+/** Whether events are sent: a collector address and a way to sign them. */
+function active() {
+  return Boolean(cfg.url && keyFor('POST', '/v1/ingest'));
+}
 
 function spill(event) {
   try { process.stdout.write(`${JSON.stringify({ tq_error_event: event })}\n`); } catch { /* nothing left */ }
@@ -761,19 +1505,46 @@ function refused(res, batch) {
   }).catch(() => {});
 }
 
-function enqueue(event) {
-  if (!cfg.url || !cfg.secret) {
-    if (cfg.log && cfg.env !== 'test') cfg.log(`errorTracker: ${formatCode(event.code)} ${event.error && event.error.type}: ${event.error && event.error.message}`);
+/** Queues an event; one a running request holds (holdFor, its context) waits for the answer. */
+function enqueue(event, holdFor = null) {
+  if (!active()) {
+    if (cfg.log && cfg.env !== 'test' && event.kind !== 'stubs' && event.kind !== 'jobrun') cfg.log(`errorTracker: ${formatCode(event.code)} ${event.error && event.error.type}: ${event.error && event.error.message}`);
     return;
   }
-  queue.push({ event, at: Date.now() });
+  const item = { event, at: Date.now() };
+  if (holdFor) {
+    item.hold = true;
+    item.holdUntil = item.at + HOLD_MS;
+    holdFor.held = item;
+  }
+  queue.push(item);
   while (queue.length > MAX_QUEUE) spill(queue.shift().event);
-  if (queue.length >= BATCH) flush().catch(() => {}); else schedule();
+  if (queue.length >= BATCH) drain().catch(() => {}); else schedule();
+}
+
+/**
+ * The queued items that may leave now (not held by a running request), in
+ * order: BATCH at most, and MAX_BATCH_BYTES at most unless one alone is more.
+ */
+function takeBatch() {
+  const now = Date.now();
+  const batch = [];
+  let bytes = 0;
+  for (let i = 0; i < queue.length && batch.length < BATCH;) {
+    const item = queue[i];
+    if (item.hold && now < item.holdUntil) { i += 1; continue; }
+    const size = Buffer.byteLength(safe(() => JSON.stringify(item.event), '') || '') + 1;
+    if (batch.length && bytes + size > MAX_BATCH_BYTES) break;
+    queue.splice(i, 1);
+    batch.push(item);
+    bytes += size;
+  }
+  return batch;
 }
 
 function schedule() {
   if (timer) return;
-  timer = setTimeout(() => { timer = null; flush().catch(() => {}); }, backoff || FLUSH_MS);
+  timer = setTimeout(() => { timer = null; drain().catch(() => {}); }, backoff || FLUSH_MS);
   if (timer.unref) timer.unref();
 }
 
@@ -793,13 +1564,37 @@ function verifySignature(secret, header, method, pathWithQuery, rawBody, skewSec
   return got.length === want.length && crypto.timingSafeEqual(got, want);
 }
 
-/** A signed call to the collector (also used by the read routes in SSO and dash-be). */
+// A key id as it may go in a header: printable ASCII without spaces.
+const KEY_ID_RE = /^[\x21-\x7e]{1,200}$/;
+
+/**
+ * The key a call to the collector is signed with: POST /v1/ingest with the
+ * write key, any other call with the read key, each when both its id and its
+ * secret are set ({ id, secret }); else the shared ERRORS_INGEST_SECRET
+ * without a key header ({ id: null, secret }); null when there is none.
+ */
+function keyFor(method, pathWithQuery) {
+  const ingest = String(method).toUpperCase() === 'POST' && String(pathWithQuery).split('?')[0] === '/v1/ingest';
+  const id = ingest ? cfg.writeKeyId : cfg.readKeyId;
+  const secret = ingest ? cfg.writeKey : cfg.readKey;
+  if (typeof id === 'string' && KEY_ID_RE.test(id) && secret) return { id, secret };
+  return cfg.secret ? { id: null, secret: cfg.secret } : null;
+}
+
+/**
+ * A signed call to the collector: the batches of events, and the read and
+ * change routes in SSO and dash-be. Throws errors_unconfigured without an
+ * address or a key for it.
+ */
 async function collectorFetch(method, pathWithQuery, body, { timeoutMs = 5000 } = {}) {
-  if (!cfg.url || !cfg.secret || !nativeFetch) { const e = new Error('error collector not configured'); e.code = 'errors_unconfigured'; throw e; }
+  const key = cfg.url ? keyFor(method, pathWithQuery) : null;
+  if (!key || !nativeFetch) { const e = new Error('error collector not configured'); e.code = 'errors_unconfigured'; throw e; }
   const raw = body === undefined ? '' : JSON.stringify(body);
+  const headers = { 'content-type': 'application/json', 'x-tq-errors-sig': sign(key.secret, method, pathWithQuery, raw) };
+  if (key.id) headers['x-tq-errors-key'] = key.id;
   const res = await nativeFetch(`${cfg.url.replace(/\/$/, '')}${pathWithQuery}`, {
     method,
-    headers: { 'content-type': 'application/json', 'x-tq-errors-sig': sign(cfg.secret, method, pathWithQuery, raw) },
+    headers,
     body: raw || undefined,
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -822,27 +1617,66 @@ async function enriched(events) {
   }
 }
 
-async function flush() {
-  if (sending || !queue.length || !cfg.url || !cfg.secret) return;
-  sending = true;
-  const batch = queue.splice(0, BATCH);
+/** One batch to the collector. → true when it left (stored or refused), false when it waits for a later try. */
+async function sendBatch(batch) {
+  const gen = generation;
   try {
     await enriched(batch.map((b) => b.event));
+    for (const b of batch) if (b.event.actor) b.event.actor = withoutSessionHash(b.event.actor);
     const res = await collectorFetch('POST', '/v1/ingest', { events: batch.map((b) => b.event) });
     if (!res.ok && res.status >= 500) throw new Error(`collector answered ${res.status}`);
     if (!res.ok) refused(res, batch);
     backoff = 0;
+    return true;
   } catch {
+    if (gen !== generation) return false;
     const now = Date.now();
     const keep = [];
     for (const b of batch) { if (now - b.at >= GIVE_UP_MS) spill(b.event); else keep.push(b); }
     queue.unshift(...keep);
     while (queue.length > MAX_QUEUE) spill(queue.shift().event);
     backoff = Math.min(MAX_BACKOFF_MS, backoff ? backoff * 2 : 1000);
-  } finally {
-    sending = false;
-    if (queue.length) schedule();
+    return false;
   }
+}
+
+async function drainLoop(until) {
+  const gen = generation;
+  try {
+    while (gen === generation && active() && Date.now() < until) {
+      releaseStubs(false);
+      const batch = queue.length ? takeBatch() : [];
+      if (!batch.length || !(await sendBatch(batch))) break;
+    }
+  } finally {
+    draining = null;
+    if (queue.length && active()) schedule();
+  }
+}
+
+/**
+ * Sends what may leave now, batch after batch, until the queue is empty, a
+ * send fails or `until` has passed; one drain at a time (a call while one
+ * runs gets that one).
+ */
+function drain(until = Date.now() + FLUSH_ALL_MS) {
+  if (!draining) draining = Promise.resolve().then(() => drainLoop(until));
+  return draining;
+}
+
+/**
+ * Sends everything now: every held stub (the current minute's too) and the
+ * queue, batch after batch, after a send already going. For a process that
+ * stops (it may exit once this resolves) and for tests. Resolves within about
+ * FLUSH_ALL_MS plus one call to the collector; never rejects.
+ */
+async function flush() {
+  try {
+    const until = Date.now() + FLUSH_ALL_MS;
+    releaseStubs(true);
+    while (draining && Date.now() < until) await draining;
+    await drain(until);
+  } catch { /* never throws */ }
 }
 
 // ---------------------------------------------------------------- browser tickets
@@ -851,15 +1685,21 @@ function ticketKey(secret) {
   return crypto.createHmac('sha256', secret).update('browser-ticket').digest();
 }
 
+/** What browser tickets are signed and checked with: ERRORS_TICKET_SECRET, else ERRORS_INGEST_SECRET. */
+function ticketSecret() {
+  return cfg.ticketSecret || cfg.secret || null;
+}
+
 /** A short-lived ticket naming who a browser's error events belong to. */
 function issueTicket({ userId = null, orgId = null, workspaceId = null, role = null } = {}, ttlSec = TICKET_TTL_SEC) {
-  if (!cfg.secret) return null;
+  const secret = ticketSecret();
+  if (!secret) return null;
   const payload = Buffer.from(JSON.stringify({ u: userId, o: orgId, w: workspaceId, r: role, exp: Math.floor(Date.now() / 1000) + ttlSec })).toString('base64url');
-  const mac = crypto.createHmac('sha256', ticketKey(cfg.secret)).update(payload).digest('base64url');
+  const mac = crypto.createHmac('sha256', ticketKey(secret)).update(payload).digest('base64url');
   return { ticket: `v1.${payload}.${mac}`, expiresIn: ttlSec };
 }
 
-function verifyTicket(ticket, secret = cfg.secret) {
+function verifyTicket(ticket, secret = ticketSecret()) {
   if (!secret || typeof ticket !== 'string' || ticket.length > 2000) return null;
   const parts = ticket.split('.');
   if (parts.length !== 3 || parts[0] !== 'v1') return null;
@@ -874,23 +1714,29 @@ function verifyTicket(ticket, secret = cfg.secret) {
 // ---------------------------------------------------------------- setup
 
 function configure(options = {}) {
-  for (const k of ['service', 'release', 'url', 'secret', 'env', 'resolveOwner', 'resolveProduct', 'product', 'enrich', 'resolveActor', 'routeOf', 'log']) {
+  for (const k of ['service', 'release', 'url', 'secret', 'writeKeyId', 'writeKey', 'readKeyId', 'readKey', 'ticketSecret', 'env',
+    'resolveOwner', 'resolveProduct', 'product', 'enrich', 'resolveActor', 'routeOf', 'log']) {
     if (options[k] !== undefined) cfg[k] = options[k];
   }
   return module.exports;
 }
 
 function _reset() {
+  generation += 1;
   queue.length = 0;
   recent.clear();
+  stubs.clear();
+  heldCodes = 0;
   backoff = 0;
   if (timer) { clearTimeout(timer); timer = null; }
+  if (stubTimer) { clearTimeout(stubTimer); stubTimer = null; }
 }
 
 module.exports = {
   ALPHABET, CODE_RE, configure, newCode, formatCode, parseCode, readCode,
-  requestId, answer500, capture, reference, step, prismaSteps, wrapFetch, axiosSteps, noteLogged, installProcessHooks, currentRequest,
+  requestId, answer500, capture, reference, logged, step, prismaSteps, wrapFetch, axiosSteps, noteLogged, installProcessHooks, currentRequest,
+  trackJob,
   flush, collectorFetch, sign, verifySignature, issueTicket, verifyTicket,
   maskString, maskValue, maskHeaders, maskBody, fingerprintOf, frames,
-  _internals: { queue, cfg, als, secretName, validTckn, shrink, _reset },
+  _internals: { queue, stubs, cfg, als, secretName, validTckn, shrink, trimPrisma, takeBatch, releaseStubs, fatal, envKeys, keyFor, _reset },
 };

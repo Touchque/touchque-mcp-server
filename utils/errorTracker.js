@@ -14,8 +14,9 @@
 // collector or throws into the caller.
 //
 // An event names an account only as resolveActor (or the caller) gives it;
-// it never carries a session hash. A request that sets req.tqNoBody (one whose
-// body is a device-check report) is sent without its body.
+// it never carries a session hash. A request that sets req.tqNoBody (a
+// device-check report, or another service's /internal call carrying an
+// organisation's data) is sent without its body.
 //
 // A request keeps the last Error given to console.error, to the logger or to
 // logged() while it runs: when it then answers 500 or more, that error is

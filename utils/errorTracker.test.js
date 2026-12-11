@@ -900,34 +900,137 @@ describe('jobs', () => {
 });
 
 describe('crashes', () => {
-  test('a crash is sent before a process that exits on it may exit', async () => {
+  // The tracker's own stdout lines ({"tq_error_fatal": ...} and {"tq_error_event": ...}), taken out of the output.
+  function trackerLines() {
+    const lines = [];
+    const write = process.stdout.write;
+    process.stdout.write = (chunk, ...rest) => {
+      if (/^\{"tq_error_(event|fatal)":/.test(String(chunk))) { lines.push(JSON.parse(String(chunk))); return true; }
+      return write.call(process.stdout, chunk, ...rest);
+    };
+    return { lines, restore: () => { process.stdout.write = write; } };
+  }
+  const kinds = (lines) => lines.map((line) => Object.keys(line)[0]);
+
+  test('a crash is sent before a process that exits on it may exit; stdout gets only its short line', async () => {
     const c = await collector();
     const exits = [];
     const realExit = process.exit;
-    const write = process.stdout.write;
-    const written = [];
-    process.stdout.write = (chunk, ...rest) => {
-      if (String(chunk).includes('tq_error_event')) { written.push(String(chunk)); return true; }
-      return write.call(process.stdout, chunk, ...rest);
-    };
+    const release = tracker._internals.cfg.release;
+    const out = trackerLines();
     process.exit = (n) => { exits.push({ n, received: c.received.length }); };
     try {
-      tracker.configure({ service: 'mcp', url: c.url, secret: SECRET });
-      const shown = tracker._internals.fatal('uncaughtException', new Error('crashed'), { exit: true });
+      tracker.configure({ service: 'mcp', release: 'r-crash', url: c.url, secret: SECRET, resolveActor: () => ({ type: 'member', userId: 'user-7', orgId: 'org-7' }) });
+      const req = { method: 'POST', originalUrl: '/mcp', ip: '203.0.113.5', headers: { 'content-type': 'application/json', 'user-agent': 'UA' }, body: { note: 'for jane@example.com' } };
+      const shown = tracker._internals.als.run({ req, steps: [] }, () => tracker._internals.fatal('uncaughtException', new Error('crashed for jane@example.com'), { exit: true }));
       for (let i = 0; i < 100 && !exits.length; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
       expect(exits).toEqual([{ n: 1, received: 1 }]);
       const ev = c.received[0].body.events[0];
-      expect(ev).toMatchObject({ code: tracker.parseCode(shown), severity: 'fatal', kind: 'crash', data: { kind: 'uncaughtException' } });
-      expect(JSON.parse(written[0]).tq_error_event.code).toBe(ev.code);
-      const before = exits.length;
-      tracker._internals.fatal('unhandledRejection', 'not an Error');
-      await new Promise((resolve) => setTimeout(resolve, 30));
-      expect(exits).toHaveLength(before);
+      expect(ev).toMatchObject({ code: tracker.parseCode(shown), severity: 'fatal', kind: 'crash', data: { kind: 'uncaughtException' }, error: { message: 'crashed for jane@example.com' }, request: { path: '/mcp' }, actor: { userId: 'user-7' } });
+      expect(out.lines).toEqual([{ tq_error_fatal: { code: shown, kind: 'crash', service: 'mcp', release: 'r-crash', fingerprint: ev.fingerprint, error: 'Error', occurredAt: ev.occurredAt } }]);
+      // A process that goes on after a crash is not ended; delivered, the crash again leaves only its short line.
+      const again = tracker._internals.fatal('unhandledRejection', 'not an Error');
+      await tracker.flush();
+      expect(exits).toHaveLength(1);
+      expect(c.received).toHaveLength(2);
+      expect(kinds(out.lines)).toEqual(['tq_error_fatal', 'tq_error_fatal']);
+      expect(out.lines[1].tq_error_fatal.code).toBe(again);
+      expect(JSON.stringify(out.lines)).not.toMatch(/jane|crashed|not an Error|user-7|\/mcp/);
     } finally {
       process.exit = realExit;
-      process.stdout.write = write;
+      out.restore();
+      tracker.configure({ release });
       c.server.close();
     }
+  });
+
+  test('a crash the collector does not get follows its short line in full, once, and leaves the queue', async () => {
+    // The collector answers 500.
+    const c = await collector(500);
+    let out = trackerLines();
+    try {
+      tracker.configure({ service: 'auth', url: c.url, secret: SECRET });
+      const shown = tracker._internals.fatal('unhandledRejection', new Error('crashed while the collector fails'));
+      await tracker.flush();
+      expect(c.received).toHaveLength(1);
+      expect(kinds(out.lines)).toEqual(['tq_error_fatal', 'tq_error_event']);
+      expect(out.lines[0].tq_error_fatal.code).toBe(shown);
+      expect(out.lines[1].tq_error_event).toMatchObject({ code: tracker.parseCode(shown), severity: 'fatal', error: { message: 'crashed while the collector fails' } });
+      expect(tracker._internals.queue).toHaveLength(0);
+      await tracker.flush();
+      tracker._internals.spillCrashes();
+      expect(out.lines).toHaveLength(2);
+    } finally {
+      out.restore();
+      c.server.close();
+    }
+    // Nobody listens, and the process exits on the crash: the event is written before the exit.
+    tracker._internals._reset();
+    const exits = [];
+    const realExit = process.exit;
+    out = trackerLines();
+    process.exit = (n) => { exits.push({ n, lines: out.lines.length }); };
+    try {
+      tracker.configure({ service: 'mcp', url: 'http://127.0.0.1:9', secret: SECRET });
+      const shown = tracker._internals.fatal('uncaughtException', new Error('crashed again'), { exit: true });
+      for (let i = 0; i < 300 && !exits.length; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(exits).toEqual([{ n: 1, lines: 2 }]);
+      expect(kinds(out.lines)).toEqual(['tq_error_fatal', 'tq_error_event']);
+      expect(out.lines[1].tq_error_event).toMatchObject({ code: tracker.parseCode(shown), error: { message: 'crashed again' } });
+      expect(tracker._internals.queue).toHaveLength(0);
+    } finally {
+      process.exit = realExit;
+      out.restore();
+    }
+  });
+
+  test('a crash the collector refuses is written in full once, as any refused event', async () => {
+    const c = await collector(401);
+    const out = trackerLines();
+    try {
+      tracker.configure({ service: 'dashbe', url: c.url, secret: SECRET });
+      const shown = tracker._internals.fatal('unhandledRejection', new Error('refused crash'));
+      await tracker.flush();
+      expect(c.received).toHaveLength(1);
+      expect(kinds(out.lines)).toEqual(['tq_error_fatal', 'tq_error_event']);
+      expect(out.lines[1].tq_error_event.code).toBe(tracker.parseCode(shown));
+      expect(tracker._internals.queue).toHaveLength(0);
+      tracker._internals.spillCrashes();
+      expect(out.lines).toHaveLength(2);
+    } finally {
+      out.restore();
+      c.server.close();
+    }
+  });
+
+  test('a crash still on its way when the process exits is written in full then, once; one exit listener for any number of crashes', async () => {
+    const asked = [];
+    const held = [];
+    const server = http.createServer((req, res) => { asked.push(req.url); held.push(res); });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const out = trackerLines();
+    try {
+      tracker.configure({ service: 'sso', url: `http://127.0.0.1:${server.address().port}`, secret: SECRET });
+      const first = tracker._internals.fatal('uncaughtException', new Error('crashed while the collector hangs'));
+      const second = tracker._internals.fatal('unhandledRejection', new Error('and again'));
+      for (let i = 0; i < 100 && !asked.length; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(asked).toEqual(['/v1/ingest']);
+      expect(kinds(out.lines)).toEqual(['tq_error_fatal', 'tq_error_fatal']);
+      expect(process.listeners('exit').filter((fn) => fn === tracker._internals.spillCrashes)).toHaveLength(1);
+      // What the process's 'exit' runs.
+      tracker._internals.spillCrashes();
+      tracker._internals.spillCrashes();
+      expect(kinds(out.lines)).toEqual(['tq_error_fatal', 'tq_error_fatal', 'tq_error_event', 'tq_error_event']);
+      expect(out.lines.slice(2).map((line) => line.tq_error_event.code)).toEqual([tracker.parseCode(first), tracker.parseCode(second)]);
+    } finally {
+      // The collector answers at last: the send ends, and nothing more is written.
+      tracker._internals._reset();
+      for (const res of held) { res.writeHead(500); res.end(); }
+      await tracker.flush();
+      server.close();
+      out.restore();
+    }
+    expect(out.lines).toHaveLength(4);
   });
 });
 

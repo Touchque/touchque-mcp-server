@@ -1430,23 +1430,74 @@ function jobRun(job, ctx, startedAt, threw, thrown) {
 // After a crash, a process that exits once the event is sent waits this long at most.
 const EXIT_AFTER_MS = 6000;
 let exitOnFatal = false;
+// Crash events neither delivered nor written to the log yet. Each leaves by
+// the end of the flush its crash started; one still here when the process
+// exits first (its own crash handler's exit, or EXIT_AFTER_MS) is written then.
+const crashes = new Set();
+let exitHooked = false;
 
 /**
- * An exception nothing caught: a fatal event, also written to stdout at once,
- * then everything is sent (flush()). exit: the process then ends with code 1,
- * once that is done or after EXIT_AFTER_MS. → the shown code.
+ * The line a crash writes to stdout at once: its shown code, kind, service,
+ * release, fingerprint, error name and time; never its message, stack,
+ * request, actor or data. The engine's tracker writes the same line.
+ */
+function fatalLine(event) {
+  const line = {
+    code: formatCode(event.code),
+    kind: event.kind ?? null,
+    service: event.service ?? null,
+    release: event.release ?? null,
+    fingerprint: event.fingerprint ?? null,
+    error: (event.error && event.error.type) ?? null,
+    occurredAt: event.occurredAt ?? null,
+  };
+  try { process.stdout.write(`${JSON.stringify({ tq_error_fatal: line })}\n`); } catch { /* nothing left */ }
+}
+
+/** The process is exiting: every crash not delivered or written yet goes to the log now. */
+function spillCrashes() {
+  for (const event of [...crashes]) spill(event);
+}
+
+/**
+ * The flush a crash started has ended: if the crash has not left, it is taken
+ * off the queue and written whole to the log, as an event that is not delivered.
+ */
+function settleCrash(event) {
+  if (!crashes.has(event)) return;
+  const i = queue.findIndex((item) => item.event === event);
+  if (i >= 0) queue.splice(i, 1);
+  spill(event);
+}
+
+/**
+ * An exception nothing caught: a fatal event. Only its short line goes to
+ * stdout at once (fatalLine), then everything is sent (flush()). The event
+ * itself is written to stdout only if that flush does not deliver it (it then
+ * leaves the queue), or when the process exits before the flush ends: the
+ * rule for every event that is not delivered. exit: the process then ends
+ * with code 1, once that is done or after EXIT_AFTER_MS. → the shown code.
  */
 function fatal(kind, reason, { exit = false } = {}) {
   let code = null;
+  let event = null;
   try {
     const err = isError(reason) ? reason : new Error(String(reason));
     // The process's own handlers log it next: that is not a second event.
     try { if (!err.__tqNoted) Object.defineProperty(err, '__tqNoted', { value: true }); } catch { /* a frozen error */ }
     code = capture(err, null, { severity: 'fatal', kind: 'crash', data: { kind } });
     const item = queued(parseCode(code));
-    if (item) process.stdout.write(`${JSON.stringify({ tq_error_event: item.event })}\n`);
+    if (item) {
+      event = item.event;
+      fatalLine(event);
+      crashes.add(event);
+      if (!exitHooked) {
+        exitHooked = true;
+        process.once('exit', spillCrashes);
+      }
+    }
   } catch { /* the process goes on to its own handling */ }
-  const sent = flush();
+  const sent = flush().then(() => { if (event) settleCrash(event); });
   if (exit) {
     const stop = () => { try { process.exit(1); } catch { /* already exiting */ } };
     const timer = setTimeout(stop, EXIT_AFTER_MS);
@@ -1486,7 +1537,14 @@ function active() {
   return Boolean(cfg.url && keyFor('POST', '/v1/ingest'));
 }
 
+// Events already written to this process's log.
+const written = new WeakSet();
+
+/** An event that is not delivered goes to this process's log, once. */
 function spill(event) {
+  crashes.delete(event);
+  if (written.has(event)) return;
+  written.add(event);
   try { process.stdout.write(`${JSON.stringify({ tq_error_event: event })}\n`); } catch { /* nothing left */ }
 }
 
@@ -1625,7 +1683,7 @@ async function sendBatch(batch) {
     for (const b of batch) if (b.event.actor) b.event.actor = withoutSessionHash(b.event.actor);
     const res = await collectorFetch('POST', '/v1/ingest', { events: batch.map((b) => b.event) });
     if (!res.ok && res.status >= 500) throw new Error(`collector answered ${res.status}`);
-    if (!res.ok) refused(res, batch);
+    if (!res.ok) refused(res, batch); else for (const b of batch) crashes.delete(b.event);
     backoff = 0;
     return true;
   } catch {
@@ -1724,6 +1782,7 @@ function configure(options = {}) {
 function _reset() {
   generation += 1;
   queue.length = 0;
+  crashes.clear();
   recent.clear();
   stubs.clear();
   heldCodes = 0;
@@ -1738,5 +1797,5 @@ module.exports = {
   trackJob,
   flush, collectorFetch, sign, verifySignature, issueTicket, verifyTicket,
   maskString, maskValue, maskHeaders, maskBody, fingerprintOf, frames,
-  _internals: { queue, stubs, cfg, als, secretName, validTckn, shrink, trimPrisma, takeBatch, releaseStubs, fatal, envKeys, keyFor, _reset },
+  _internals: { queue, stubs, cfg, als, secretName, validTckn, shrink, trimPrisma, takeBatch, releaseStubs, fatal, spillCrashes, envKeys, keyFor, _reset },
 };

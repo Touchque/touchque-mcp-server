@@ -14,9 +14,11 @@
 // collector or throws into the caller.
 //
 // An event names an account only as resolveActor (or the caller) gives it;
-// it never carries a session hash. A request that sets req.tqNoBody (a
+// it never carries a session hash, and no Device risk request id or visitor
+// id stays in any text it keeps. A request that sets req.tqNoBody (a
 // device-check report, or another service's /internal call carrying an
-// organisation's data) is sent without its body.
+// organisation's data) is sent without its body and its query, and with the
+// route Express matched in place of its path.
 //
 // A request keeps the last Error given to console.error, to the logger or to
 // logged() while it runs: when it then answers 500 or more, that error is
@@ -202,7 +204,7 @@ function readCode(value) {
 
 // Field names never kept (lower-case, without - _ or spaces): the same rules
 // as the request log snapshot (utils/requestSnapshot.js in the authenticator).
-const SECRET_WORD = /(accountnumber|accountno|cardnumber|password|passwd|passphrase|passcode|secret|token|apikey|privatekey|signingkey|masterkey|encryptionkey|credential|signature|cookie|authorization|seed|assertion|attestation|hmac|otp|recoverycode|backupcode|clientdatajson|authenticatordata|userhandle|samlresponse|samlrequest|relaystate|magiclink|resetlink|invitelink|sessionid|nationalid|biometrics|clientsignals|deviceriskrequestid|devicefingerprint)/;
+const SECRET_WORD = /(accountnumber|accountno|cardnumber|password|passwd|passphrase|passcode|secret|token|apikey|privatekey|signingkey|masterkey|encryptionkey|credential|signature|cookie|authorization|seed|assertion|attestation|hmac|otp|recoverycode|backupcode|clientdatajson|authenticatordata|userhandle|samlresponse|samlrequest|relaystate|magiclink|resetlink|invitelink|sessionid|nationalid|biometrics|clientsignals|deviceriskrequestid|touchquerequestid|devicefingerprint)/;
 const SECRET_END = /(code|codes|key|keys|pin|challenge|response|proof|nonce|sid|jwt|verifier|grant|sealed|magic|dpop|cvv|cvc|iban|ssn|tckn|tcno|rawid|sig|pass|pwd|link|ticket|invitation|invite|devicerisk|hash)$/;
 const PLAIN_CODE = /^(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|P\d{4}|[A-Z]{2,3}|[a-z]{2,3}(?:-[A-Z]{2})?|[a-z][a-z0-9]*(?:_[a-z0-9]+)+)$/;
 const CODE_LIKE = /(code|codes|response)$/;
@@ -221,6 +223,12 @@ const TQ_KEY = /\btq_[A-Za-z0-9_]{8,}/g;
 const PEM = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
 const QUERY_SECRET = /([?&#](?:[A-Za-z0-9_.-]*?(?:token|secret|password|passwd|code|key|sig|signature|ticket|assertion|otp|session)[A-Za-z0-9_.-]*)=)[^&#\s"']+/gi;
 const LONG_OPAQUE = /\b[A-Za-z0-9+_-]{40,}={0,2}/g;
+// A Device risk request id (dre_ and 22 base64url characters; a page's form
+// field adds a dot and 18 characters of how the pointer moved, then a dot and
+// 17 of how the page was typed into) and a visitor id (tqv_ and 20): shorter
+// than LONG_OPAQUE, so masked by this rule wherever they are written, a cut
+// one too. The browser tracker (errors/errorTracker.js) has the same rule.
+const DEVICE_RISK_ID = /(?<![A-Za-z0-9_-])(?:dre_[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]+){0,2}|tqv_[A-Za-z0-9_-]{4,})/g;
 const PHONE = /(\+)(\d)[\d\s().-]{7,}(\d{2})\b/g;
 // A Turkish mobile number written without '+': 0532 123 45 67, 05321234567,
 // 532-123-45-67, (0532) 123 45 67, 90 532…, 0090 532…; never part of a longer
@@ -455,6 +463,7 @@ function maskPhrase(m, name, sep, q, value) {
 
 function maskText(text, stack) {
   let out = text.replace(PEM, MASK).replace(BEARER, (_m, kind) => `${kind} ${MASK}`).replace(JWT, MASK).replace(TQ_KEY, MASK)
+    .replace(DEVICE_RISK_ID, MASK)
     .replace(QUERY_SECRET, (_m, head) => `${head}${MASK}`).replace(URL_CREDENTIALS, (_m, scheme, user) => `${scheme}${user}:${MASK}@`);
   out = maskPairs(out).replace(PG_KEY, maskPgKey).replace(SECRET_PHRASE, maskPhrase).replace(CRYPT_HASH, MASK)
     .replace(stack ? HEX_DIGEST_STACK : HEX_DIGEST, MASK);
@@ -471,13 +480,14 @@ function maskText(text, stack) {
 }
 
 /**
- * One string as the tracker may keep it: tokens, keys, secret query values and
- * the values of secret-named keys written in it (otp: 482913) masked, and
- * one-time, recovery and backup codes named in a sentence; password hashes and
- * hex digests masked; a Prisma call's echoed arguments dropped; phone numbers
- * (with or without '+'), IBANs, card numbers and Turkish ID numbers masked;
- * e-mail addresses kept. `stack: true` is for a stack: its message is masked
- * like any text, and its frames keep their long path-like runs.
+ * One string as the tracker may keep it: tokens, keys, Device risk request and
+ * visitor ids, secret query values and the values of secret-named keys written
+ * in it (otp: 482913) masked, and one-time, recovery and backup codes named in
+ * a sentence; password hashes and hex digests masked; a Prisma call's echoed
+ * arguments dropped; phone numbers (with or without '+'), IBANs, card numbers
+ * and Turkish ID numbers masked; e-mail addresses kept. `stack: true` is for a
+ * stack: its message is masked like any text, and its frames keep their long
+ * path-like runs.
  */
 function maskString(value, max = MAX_STRING, { stack = false } = {}) {
   let text = String(value);
@@ -492,7 +502,7 @@ function maskString(value, max = MAX_STRING, { stack = false } = {}) {
   return cut(text, max);
 }
 
-/** A JSON-like value with secret fields masked and its size bounded. */
+/** A JSON-like value with secret fields masked, no Device risk id in its keys either, and its size bounded. */
 function maskValue(value, { depth = 0, key = null, maxString = MAX_STRING } = {}) {
   if (value === null || value === undefined) return value;
   if (key !== null && secretName(key, value)) return MASK;
@@ -517,7 +527,7 @@ function maskValue(value, { depth = 0, key = null, maxString = MAX_STRING } = {}
     for (const [k, v] of Object.entries(value)) {
       if (n >= MAX_ITEMS) { out['…'] = `[+${Object.keys(value).length - MAX_ITEMS} more]`; break; }
       if (typeof v === 'function') continue;
-      out[cut(k, 100)] = maskValue(v, { depth: depth + 1, key: k, maxString });
+      out[cut(k.replace(DEVICE_RISK_ID, MASK), 100)] = maskValue(v, { depth: depth + 1, key: k, maxString });
       n += 1;
     }
     return out;
@@ -714,11 +724,12 @@ function addStep(ctx, label, startedAt, ok) {
   if (ctx.steps.length > MAX_STEPS) ctx.steps.shift();
 }
 
-/** A step of the current request, written by the code itself. */
+/** A step of the current request, written by the code itself: its label masked as any text, its data as any value. */
 function step(label, data) {
   const ctx = als.getStore();
   if (!ctx) return;
-  addStep(ctx, data ? `${label} ${maskString(JSON.stringify(maskValue(data)), 120)}` : label, Date.now(), true);
+  const text = maskString(label, 160);
+  addStep(ctx, data ? `${text} ${maskString(JSON.stringify(maskValue(data)), 120)}` : text, Date.now(), true);
 }
 
 /** Every Prisma query of a request becomes a step (model.action and time; never the arguments). */
@@ -799,23 +810,60 @@ function safe(fn, fallback = null) {
   try { const v = fn(); return v === undefined ? fallback : v; } catch { return fallback; }
 }
 
+/**
+ * The route Express matched: req.baseUrl (the mount path of the route's
+ * router; when the app's own error handler runs, Express has already set it
+ * back to the app's, so there the pattern goes without it) and the route's
+ * pattern; null when no route matched. An event's route (and so its
+ * fingerprint) is this.
+ */
+function matchedRoute(req) {
+  return req.route && req.route.path ? `${req.baseUrl || ''}${req.route.path}` : null;
+}
+
+/**
+ * The route Express matched with its whole mount path, wherever the event is
+ * filed: the request's own path up to what the pattern matched, then the
+ * pattern, when each of the pattern's segments is a word or a :name and its
+ * words are the path's own; else matchedRoute.
+ */
+function fullRoute(req) {
+  const pattern = req.route && req.route.path;
+  if (typeof pattern !== 'string' || pattern[0] !== '/') return matchedRoute(req);
+  const want = pattern.replace(/\/+$/, '').split('/').slice(1);
+  const have = String(req.originalUrl || req.url || '').split('?')[0].replace(/\/+$/, '').split('/').slice(1);
+  const at = have.length - want.length;
+  const fits = at >= 0 && want.every((s, i) => /^:[A-Za-z_$][\w$]*$/.test(s) || (/^[\w.~-]+$/.test(s) && s.toLowerCase() === have[at + i].toLowerCase()));
+  return fits ? `${have.slice(0, at).map((s) => `/${s}`).join('')}${pattern}` : matchedRoute(req);
+}
+
 function defaultRoute(req) {
-  if (req.route && req.route.path) return `${req.baseUrl || ''}${req.route.path}`;
+  const matched = matchedRoute(req);
+  if (matched) return matched;
   const p = String(req.originalUrl || req.url || '').split('?')[0];
   return p.replace(/\/[0-9a-f]{8}-[0-9a-f-]{27,}(?=\/|$)/gi, '/:id').replace(/\/\d+(?=\/|$)/g, '/:n')
     .replace(/\/[A-Za-z0-9_-]{20,}(?=\/|$)/g, '/:id');
 }
 
+/**
+ * The request as an event keeps it. Its route is the pattern Express matched,
+ * else its path with ids as :id and numbers as :n; a Device risk id anywhere in
+ * it is an id too. A request marked tqNoBody (its path and query can hold
+ * Device risk ids, end users' names or an organisation's data) keeps the route
+ * Express matched, with its mount path, as its path (fullRoute), or its masked
+ * path when none matched, and no query and no body.
+ */
 function requestPart(req) {
   const headers = req.headers || {};
   const full = String(req.originalUrl || req.url || '');
   const [rawPath] = full.split('?');
+  const route = String(safe(() => (cfg.routeOf ? cfg.routeOf(req) : null)) || defaultRoute(req)).replace(DEVICE_RISK_ID, ':id');
   return {
     id: req.id || null,
     method: req.method || null,
-    route: cut(safe(() => (cfg.routeOf ? cfg.routeOf(req) : null)) || defaultRoute(req), 200),
-    path: maskString(rawPath, 500),
-    query: req.query && Object.keys(req.query).length ? maskValue(req.query) : undefined,
+    route: cut(route, 200),
+    path: maskString((req.tqNoBody && fullRoute(req)) || rawPath, 500),
+    query: !req.tqNoBody && req.query && Object.keys(req.query).length ? maskValue(req.query) : undefined,
     headers: maskHeaders(headers),
     body: req.tqNoBody ? undefined : maskBody(req.body, headers['content-type']),
     bodyBytes: Number(headers['content-length']) || undefined,

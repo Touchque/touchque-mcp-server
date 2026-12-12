@@ -198,6 +198,17 @@ describe('masking', () => {
     expect(text).toBe('identify failed deviceRiskRequestId=[masked] clientSignals: "[masked]" deviceFingerprint="[masked]" biometrics: [masked]');
     expect(tracker.maskBody('{"deviceRiskRequestId":"drr_9","clientSignals":{"a":1}}', 'text/plain')).not.toMatch(/drr_9|"a":1/);
   });
+
+  test("Touchque Login's form field touchque_request_id is masked by its name, as deviceRiskRequestId is", () => {
+    const form = { email: 'ada@example.com', touchque_request_id: 'not-yet-an-id', touchqueRequestId: 'x1', 'touchque-request-id': 'y2' };
+    expect(tracker.maskBody(form, 'application/x-www-form-urlencoded')).toEqual({
+      email: 'ada@example.com', touchque_request_id: '[masked]', touchqueRequestId: '[masked]', 'touchque-request-id': '[masked]',
+    });
+    expect(tracker.maskString('sign-in form touchque_request_id=not-yet-an-id refused')).toBe('sign-in form touchque_request_id=[masked] refused');
+    tracker.configure({ service: 'auth', url: 'http://127.0.0.1:9', secret: SECRET });
+    tracker.capture(new Error('sign-in failed'), { method: 'POST', originalUrl: '/t/acme/sign-in?touchque_request_id=not-yet-an-id', query: { touchque_request_id: 'not-yet-an-id' }, headers: {} });
+    expect(tracker._internals.queue[0].event.request.query).toEqual({ touchque_request_id: '[masked]' });
+  });
 });
 
 describe('fingerprint', () => {
@@ -1083,6 +1094,127 @@ describe('people and device checks', () => {
     } finally {
       c.server.close();
     }
+  });
+
+  test('a request marked tqNoBody keeps the route Express matched as its path and no query; its route and fingerprint stay as they were', () => {
+    tracker.configure({ service: 'auth', url: 'http://127.0.0.1:9', secret: SECRET });
+    const req = (extra) => ({
+      method: 'GET', originalUrl: '/device-risk/accounts/ada%40example.com?visitorId=tqv_Vb5Nc1Wd7Xe3Yf9Zg2Ah&from=2026-12-01',
+      baseUrl: '/device-risk', route: { path: '/accounts/:externalUsername' }, query: { visitorId: 'tqv_Vb5Nc1Wd7Xe3Yf9Zg2Ah', from: '2026-12-01' },
+      headers: { 'user-agent': 'UA' }, ...extra,
+    });
+    const err = new Error('store unavailable');
+    tracker.capture(err, req({ tqNoBody: true }), { status: 500 });
+    tracker.capture(err, req({}), { status: 500 });
+    tracker.capture(err, req({ tqNoBody: true, baseUrl: '', route: undefined }), { status: 500 });
+    const [marked, plain, unmatched] = tracker._internals.queue.map((q) => q.event);
+    expect(marked.request.path).toBe('/device-risk/accounts/:externalUsername');
+    expect(marked.request.query).toBeUndefined();
+    expect(JSON.stringify(marked)).not.toContain('example.com');
+    expect(plain.request.path).toBe('/device-risk/accounts/ada%40example.com');
+    expect(plain.request.query).toEqual({ visitorId: '[masked]', from: '2026-12-01' });
+    expect(marked.request.route).toBe('/device-risk/accounts/:externalUsername');
+    expect(marked.request.route).toBe(plain.request.route);
+    expect(marked.fingerprint).toBe(plain.fingerprint);
+    // No route matched: the raw path, masked, and still no query.
+    expect(unmatched.request.path).toBe('/device-risk/accounts/ada%40example.com');
+    expect(unmatched.request.query).toBeUndefined();
+  });
+
+  test("at the app's error handler a tqNoBody request's path gets its mount path back from the request's own path, only where the pattern fits it word for word", () => {
+    tracker.configure({ service: 'auth', url: 'http://127.0.0.1:9', secret: SECRET });
+    const cases = [
+      ['/device-risk/accounts/ada%40example.com?q=1', '/accounts/:externalUsername', '/device-risk/accounts/:externalUsername'],
+      ['/Device-Risk/Accounts/ada%40example.com/', '/accounts/:externalUsername', '/Device-Risk/accounts/:externalUsername'],
+      ['/device-risk/events', '/events', '/device-risk/events'],
+      // Not the path's own words, or more than words and :names: the pattern alone.
+      ['/device-risk/lookup/ada%40example.com', '/accounts/:externalUsername', '/accounts/:externalUsername'],
+      ['/device-risk/accounts/ada%40example.com', '/accounts/*', '/accounts/*'],
+      ['/x', '/accounts/:externalUsername', '/accounts/:externalUsername'],
+    ];
+    for (const [originalUrl, pattern] of cases) {
+      tracker.capture(new Error('store unavailable'), { method: 'GET', originalUrl, baseUrl: '', route: { path: pattern }, headers: {}, tqNoBody: true }, { status: 500 });
+    }
+    expect(tracker._internals.queue.map((q) => q.event.request.path)).toEqual(cases.map((c) => c[2]));
+  });
+
+  test('in an Express app a tqNoBody request keeps the route it matched, with its mount path, as its path wherever its event is filed; its route is as before', async () => {
+    tracker.configure({ service: 'auth', url: 'http://127.0.0.1:9', secret: SECRET });
+    const a = express();
+    a.use(tracker.requestId());
+    a.use(tracker.answer500());
+    a.use((req, res, next) => { req.tqNoBody = true; next(); });
+    const r = express.Router();
+    r.get('/accounts/:externalUsername', (req, res) => res.status(500).json({ error: 'server_error' }));
+    r.get('/events/:requestId', () => { throw new Error('store unavailable'); });
+    a.use('/device-risk', r);
+    a.use((req, res) => res.status(503).json({ error: 'unavailable' }));
+    // eslint-disable-next-line no-unused-vars
+    a.use((err, req, res, next) => {
+      tracker.capture(err, req, { status: 500 });
+      res.status(500).json({ error: 'server_error' });
+    });
+    await request(a).get('/device-risk/accounts/ada%40example.com?q=ada%40example.com');
+    await request(a).get('/device-risk/events/dre_7f3KQ9xLm2Pa0Zb8Ys4TqA?visitorId=tqv_Vb5Nc1Wd7Xe3Yf9Zg2Ah');
+    await request(a).get('/device-risk/elsewhere/dre_7f3KQ9xLm2Pa0Zb8Ys4TqA?externalUsername=ada%40example.com');
+    const events = tracker._internals.queue.map((q) => q.event);
+    expect(events.map((e) => e.request.path)).toEqual(['/device-risk/accounts/:externalUsername', '/device-risk/events/:requestId', '/device-risk/elsewhere/[masked]']);
+    // The route, and so the fingerprint, is as before: at the app's error handler Express has set req.baseUrl back.
+    expect(events.map((e) => e.request.route)).toEqual(['/device-risk/accounts/:externalUsername', '/events/:requestId', '/device-risk/elsewhere/:id']);
+    expect(events.every((e) => e.request.query === undefined)).toBe(true);
+    const text = JSON.stringify(events);
+    for (const kept of ['example.com', '7f3KQ9xLm2Pa0Zb8Ys4TqA', 'Vb5Nc1Wd7Xe3Yf9Zg2Ah']) expect(text).not.toContain(kept);
+  });
+});
+
+describe('Device risk ids', () => {
+  // A request id, a visitor id, and a page's form field as it came: the request
+  // id, a dot and 18 characters of how the pointer moved, a dot and 17 of how
+  // the page was typed into.
+  const REQ = 'dre_7f3KQ9xLm2Pa0Zb8Ys4TqA';
+  const VIS = 'tqv_Vb5Nc1Wd7Xe3Yf9Zg2Ah';
+  const FIELD = `${REQ}.1AbCdEfGhIjKlMnOpQ.rStUvWxYz01234567`;
+  const PARTS = [REQ.slice(4), VIS.slice(4), '1AbCdEfGhIjKlMnOpQ', 'rStUvWxYz01234567'];
+
+  test('a request id (with what a form field adds after it), a visitor id and a cut one are masked in any text and key; look-alikes stay', () => {
+    expect([REQ.length, VIS.length, FIELD.length]).toEqual([26, 24, 63]);
+    expect(tracker.maskString(`identify ${REQ} for ${VIS} failed`)).toBe('identify [masked] for [masked] failed');
+    expect(tracker.maskString(`field "${FIELD}" refused`)).toBe('field "[masked]" refused');
+    expect(tracker.maskString(`https://shop.example/login?next=%2F&touchque_request_id=${FIELD}#${VIS}`))
+      .toBe('https://shop.example/login?next=%2F&touchque_request_id=[masked]#[masked]');
+    expect(tracker.maskString('a log line cut at dre_7f3KQ9x…')).toBe('a log line cut at [masked]…');
+    expect(tracker.maskString(`Error: no event ${REQ}\n    at getEvent (/app/controllers/deviceRisk.controller.js:10:5)`, 2000, { stack: true }))
+      .toBe('Error: no event [masked]\n    at getEvent (/app/controllers/deviceRisk.controller.js:10:5)');
+    const kept = 'drr_01HZY3 dre_ab tqv_x undre_abcdefgh tq_v';
+    expect(tracker.maskString(kept)).toBe(kept);
+    expect(tracker.maskValue({ [REQ]: { score: 1 }, visitors: [VIS], requestId: FIELD, data: { visitorId: VIS } }))
+      .toEqual({ '[masked]': { score: 1 }, visitors: ['[masked]'], requestId: '[masked]', data: { visitorId: '[masked]' } });
+  });
+
+  test("an event keeps none: not in its request's path, query, headers, referer or route, nor in its message, cause, steps, data or answer", () => {
+    tracker.configure({ service: 'auth', url: 'http://127.0.0.1:9', secret: SECRET });
+    const req = {
+      method: 'GET', originalUrl: `/device-risk/lookup/${FIELD}?visitorId=${VIS}&${REQ}=1&page=2`, query: { visitorId: VIS, [REQ]: '1', page: '2' },
+      headers: { referer: `https://shop.example/login?touchque_request_id=${FIELD}`, 'x-touchque-device': FIELD, 'user-agent': 'UA' },
+    };
+    tracker._internals.als.run({ req, steps: [] }, () => {
+      tracker.step(`read ${REQ}`, { visitorId: VIS });
+      const err = new Error(`no event ${REQ} for ${VIS}`, { cause: new Error(`store miss ${FIELD}`) });
+      tracker.capture(err, req, { status: 500, data: { requestId: REQ }, responseBody: { error: 'server_error', requestId: REQ } });
+    });
+    const { event } = tracker._internals.queue[0];
+    const text = JSON.stringify(event);
+    for (const part of PARTS) expect(text).not.toContain(part);
+    expect(event.request.path).toBe('/device-risk/lookup/[masked]');
+    expect(event.request.query).toEqual({ visitorId: '[masked]', '[masked]': '1', page: '2' });
+    expect(event.request.route).toBe('/device-risk/lookup/:id');
+    expect(event.request.referer).toBe('https://shop.example/login?touchque_request_id=[masked]');
+    expect(event.request.headers['x-touchque-device']).toBe('[masked]');
+    expect(event.error.message).toBe('no event [masked] for [masked]');
+    expect(event.error.cause[0].message).toBe('store miss [masked]');
+    expect(event.steps.map((s) => s.label)).toEqual(['read [masked] {"visitorId":"[masked]"}']);
+    expect(event.data).toEqual({ requestId: '[masked]' });
+    expect(event.response.body).toEqual({ error: 'server_error', requestId: '[masked]' });
   });
 });
 

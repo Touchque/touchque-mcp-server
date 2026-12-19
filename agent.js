@@ -134,6 +134,9 @@ function agentFromEnv(env = process.env) {
 }
 
 const ENDED = new Set(["rejected", "blocked", "revoked", "expired", "stale", "redeemed"]);
+// The ended states where the request was refused or failed: only these name the case code. A pending, provisional,
+// awaiting or approved request and a used approval token name none; the answer's JSON still carries it.
+const FAILED = new Set(["rejected", "blocked", "revoked", "expired", "stale"]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Polls an approval for up to waitSeconds (0: once). */
@@ -155,7 +158,7 @@ function describeApproval(s) {
   if (s.status === "pending") lines.push("Not answered yet: call touchque_get_approval again (waitSeconds up to 60).");
   if (s.status === "approved" && s.approvalToken) lines.push("Approved. Pass approvalToken to the service that executes the action: it is used once, for exactly what was approved.");
   if (ENDED.has(s.status)) lines.push(`Ended (${s.status}${s.reason ? `: ${s.reason}` : ""}). Do not retry the same request without the person asking for it.`);
-  if (s.caseCode) lines.push(`Case code: ${s.caseCode}.`);
+  if (s.caseCode && FAILED.has(s.status)) lines.push(`Case code: ${s.caseCode}.`);
   return lines.join("\n");
 }
 

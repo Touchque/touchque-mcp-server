@@ -9,6 +9,9 @@
   (POST /sso/mcp/touchque/case). The SSO answers only from the person's own decisions, with what their screen
   could show: when, the app, the outcome, plain reasons, what would have let it through and who can help. A step
   such as a phone approval says nothing failed. The not-found texts say "or among your own sign-ins".
+- The agent tools (touchque_request_approval, touchque_get_approval) name the case code only when the request was
+  refused or failed (rejected, blocked, revoked, expired or stale): a pending, provisional or approved request and a
+  used approval token name none. The answer's JSON still carries it.
 
 ## 4.8.5 (2026-12-09)
 

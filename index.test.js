@@ -825,7 +825,7 @@ async function stubApi(publicKey) {
       if (req.url === "/agents/me") return send(200, { id: "agt_abcdefghijkmnpqrstuv", name: "Invoice bot", allowedTypes: ["PAY_INVOICE"] });
       if (req.method === "POST" && req.url === "/agents/approvals") {
         if (body.type !== "PAY_INVOICE") return send(403, { code: "type_not_allowed", error: "This agent may not ask approvals for that", caseCode: "K7Q2ZP" });
-        const s = { approvalId: crypto.randomUUID(), status: "pending", presence: "interactive", challengeCode: "47", expiresAt: new Date(Date.now() + 300000).toISOString() };
+        const s = { approvalId: crypto.randomUUID(), status: "pending", presence: "interactive", challengeCode: "47", expiresAt: new Date(Date.now() + 300000).toISOString(), caseCode: "K7P-2QX" };
         approvals.set(s.approvalId, s);
         return send(201, s);
       }
@@ -872,6 +872,12 @@ test("with the agent's identity, the agent tools ask the phone and hand back the
       const approved = await client.callTool({ name: "touchque_get_approval", arguments: { approvalId: id, waitSeconds: 0 } });
       assert.match(approved.content[0].text, /used once/);
       assert.match(approved.content[0].text, /eyJ\.approval\.token/);
+      // The case code comes with a refused or failed request only: not while it waits, nor once it is approved.
+      for (const answer of [asked, pending, approved]) assert.doesNotMatch(answer.content[0].text, /Case code:/);
+      Object.assign(api.approvals.get(id), { status: "rejected", challengeCode: undefined });
+      const rejected = await client.callTool({ name: "touchque_get_approval", arguments: { approvalId: id, waitSeconds: 0 } });
+      assert.match(rejected.content[0].text, /Ended \(rejected\)/);
+      assert.match(rejected.content[0].text, /\nCase code: K7P-2QX\.\n/);
 
       const refused = await client.callTool({ name: "touchque_request_approval", arguments: { user: "jane@example.com", type: "SEND_MONEY", authorizationDetails: [] } });
       assert.equal(refused.isError, true);

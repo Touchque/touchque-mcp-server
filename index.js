@@ -40,7 +40,7 @@ const {
 // resort for the least-capable client.
 
 const { version: PACKAGE_VERSION } = require("./package.json");
-const { agentFromEnv, approvalAfter, describeApproval } = require("./agent");
+const { agentFromEnv, approvalAfter, describeApproval, shownAnswer } = require("./agent");
 
 // Touchque as a tool for an AI agent (agent.js): with TQ_AGENT_ID and
 // TQ_AGENT_KEY set (the agent's own identity from tq.agents.create, never a
@@ -996,15 +996,15 @@ async function callAgentTool(name, args) {
       externalUsername: args.user, type: args.type, authorizationDetails: args.authorizationDetails,
       ...(args.reason && { reason: args.reason }), ...(args.presence && { presence: args.presence }), ...(args.mandateId && { mandateId: args.mandateId }),
     });
-    return `${describeApproval(s)}\n\n${json(s)}`;
+    return `${describeApproval(s)}\n\n${json(shownAnswer(s))}`;
   }
   if (name === "touchque_get_approval") {
     const s = await approvalAfter(AGENT, String(args.approvalId || ""), args.waitSeconds === undefined ? 30 : args.waitSeconds);
-    return `${describeApproval(s)}\n\n${json(s)}`;
+    return `${describeApproval(s)}\n\n${json(shownAnswer(s))}`;
   }
   if (name === "touchque_request_mandate") {
     const m = await AGENT.requestMandate({ externalUsername: args.user, ...Object.fromEntries(Object.entries(args).filter(([k]) => k !== "user")) });
-    return `${m.challengeCode ? `Tell the person: "Type ${m.challengeCode} in the Touchque app on your phone to approve the mandate." Never approve it yourself.\n\n` : ""}${json(m)}`;
+    return `${m.challengeCode ? `Tell the person: "Type ${m.challengeCode} in the Touchque app on your phone to approve the mandate." Never approve it yourself.\n\n` : ""}${json(shownAnswer(m))}`;
   }
   if (name === "touchque_get_mandate") return json(await AGENT.getMandate(String(args.mandateId || "")));
   return null;

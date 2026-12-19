@@ -829,6 +829,9 @@ async function stubApi(publicKey) {
         approvals.set(s.approvalId, s);
         return send(201, s);
       }
+      if (req.method === "POST" && req.url === "/agents/mandates") {
+        return send(201, { mandateId: crypto.randomUUID(), status: "pending", externalUsername: body.externalUsername, type: body.type, maxCount: body.maxCount, challengeCode: "52", caseCode: "K7P-2QX" });
+      }
       const m = /^\/agents\/approvals\/([0-9a-f-]+)$/.exec(req.url);
       if (m && approvals.has(m[1])) {
         const s = approvals.get(m[1]);
@@ -872,12 +875,29 @@ test("with the agent's identity, the agent tools ask the phone and hand back the
       const approved = await client.callTool({ name: "touchque_get_approval", arguments: { approvalId: id, waitSeconds: 0 } });
       assert.match(approved.content[0].text, /used once/);
       assert.match(approved.content[0].text, /eyJ\.approval\.token/);
-      // The case code comes with a refused or failed request only: not while it waits, nor once it is approved.
-      for (const answer of [asked, pending, approved]) assert.doesNotMatch(answer.content[0].text, /Case code:/);
-      Object.assign(api.approvals.get(id), { status: "rejected", challengeCode: undefined });
-      const rejected = await client.callTool({ name: "touchque_get_approval", arguments: { approvalId: id, waitSeconds: 0 } });
-      assert.match(rejected.content[0].text, /Ended \(rejected\)/);
-      assert.match(rejected.content[0].text, /\nCase code: K7P-2QX\.\n/);
+      // The case code comes with a refused request only, in the text and in the JSON under it: not while it waits, once
+      // it is approved or used, or when it ran out unanswered or was approved too long ago to use.
+      for (const answer of [asked, pending, approved]) assert.doesNotMatch(answer.content[0].text, /Case code|caseCode|K7P-2QX/);
+      const answerAs = async (status) => {
+        Object.assign(api.approvals.get(id), { status, challengeCode: undefined });
+        return (await client.callTool({ name: "touchque_get_approval", arguments: { approvalId: id, waitSeconds: 0 } })).content[0].text;
+      };
+      for (const status of ["expired", "stale", "redeemed"]) {
+        const text = await answerAs(status);
+        assert.match(text, new RegExp(`Ended \\(${status}\\)`));
+        assert.doesNotMatch(text, /Case code|caseCode|K7P-2QX/, status);
+      }
+      for (const status of ["rejected", "blocked", "revoked"]) {
+        const text = await answerAs(status);
+        assert.match(text, new RegExp(`Ended \\(${status}\\)`));
+        assert.match(text, /\nCase code: K7P-2QX\.\n/, status);
+        assert.match(text, /"caseCode": "K7P-2QX"/, status);
+      }
+      // A mandate waiting for the phone names no code either.
+      const mandate = (await client.callTool({ name: "touchque_request_mandate", arguments: { user: "jane@example.com", type: "PAY_INVOICE", maxCount: 3, maxTotal: { currency: "TRY", amount: "900.00" } } })).content[0].text;
+      assert.match(mandate, /Type 52 in the Touchque app/);
+      assert.match(mandate, /"mandateId"/);
+      assert.doesNotMatch(mandate, /Case code|caseCode|K7P-2QX/);
 
       const refused = await client.callTool({ name: "touchque_request_approval", arguments: { user: "jane@example.com", type: "SEND_MONEY", authorizationDetails: [] } });
       assert.equal(refused.isError, true);

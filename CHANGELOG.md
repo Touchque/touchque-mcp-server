@@ -10,8 +10,9 @@
   could show: when, the app, the outcome, plain reasons, what would have let it through and who can help. A step
   such as a phone approval says nothing failed. The not-found texts say "or among your own sign-ins".
 - The agent tools (touchque_request_approval, touchque_get_approval) name the case code only when the request was
-  refused or failed (rejected, blocked, revoked, expired or stale): a pending, provisional or approved request and a
-  used approval token name none. The answer's JSON still carries it.
+  refused (rejected, blocked or revoked), in their text and in the JSON under it. A pending, provisional or approved
+  request, one that expired unanswered or went stale before its token was used, and a used approval token name none;
+  nor does touchque_request_mandate while the mandate waits for the phone.
 
 ## 4.8.5 (2026-12-09)
 

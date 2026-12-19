@@ -134,9 +134,11 @@ function agentFromEnv(env = process.env) {
 }
 
 const ENDED = new Set(["rejected", "blocked", "revoked", "expired", "stale", "redeemed"]);
-// The ended states where the request was refused or failed: only these name the case code. A pending, provisional,
-// awaiting or approved request and a used approval token name none; the answer's JSON still carries it.
-const FAILED = new Set(["rejected", "blocked", "revoked", "expired", "stale"]);
+// The ended states where the request was refused: the person or the second approver said no (rejected), Touchque's
+// checks stopped it (blocked), or the person took the approval back on the phone (revoked). Only these name the case
+// code, in the text and in the JSON. A pending, awaiting, provisional or approved request, one that ran out unanswered
+// (expired) or was approved too long ago to use (stale), and a used approval token were not refused: they name none.
+const FAILED = new Set(["rejected", "blocked", "revoked"]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Polls an approval for up to waitSeconds (0: once). */
@@ -162,4 +164,10 @@ function describeApproval(s) {
   return lines.join("\n");
 }
 
-module.exports = { Agent, AgentError, agentFromEnv, approvalAfter, describeApproval, keyFrom, thumbprint };
+/** An approval or mandate answer as the tools show it under their text: its caseCode only when it was refused (FAILED). */
+function shownAnswer(s) {
+  if (!s || typeof s !== "object" || FAILED.has(s.status)) return s;
+  return Object.fromEntries(Object.entries(s).filter(([k]) => k !== "caseCode"));
+}
+
+module.exports = { Agent, AgentError, agentFromEnv, approvalAfter, describeApproval, shownAnswer, keyFrom, thumbprint };

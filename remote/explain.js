@@ -56,9 +56,12 @@ const labelOf = (labels, key) => (typeof key === "string" && Object.hasOwn(label
 const humanize = (s) => String(s).replace(/[_.]+/g, " ").toLowerCase().replace(/^\w/, (c) => c.toUpperCase());
 const cut = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 const sentence = (s) => (/[.!?…]$/.test(s) ? s : `${s}.`);
+// Text on one line: control, line and paragraph separator and bidi characters become spaces. An organization's own
+// names (its own, an app's, its groups') can be part of a name, a reason or a fix.
+const oneLine = (v) => textOf(typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ") : v);
 // A name an organization gave (its own, an app's), as one short line.
 const nameOf = (v) => {
-  const t = textOf(typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ") : v);
+  const t = oneLine(v);
   return t ? cut(t, 80) : null;
 };
 
@@ -187,8 +190,9 @@ function caseText(c, code) {
 function ownCaseText(c, code) {
   const k = objOf(c);
   const outcome = textOf(k.outcome);
-  const reasons = (Array.isArray(k.reasons) ? k.reasons : []).map((r) => textOf(objOf(r).text) || textOf(objOf(r).code)).filter(Boolean);
+  const reasons = (Array.isArray(k.reasons) ? k.reasons : []).map((r) => oneLine(objOf(r).text) || oneLine(objOf(r).code)).filter(Boolean);
   const why = reasons.length ? sentence(cut(reasons.join("; "), 1200)) : null;
+  const fix = oneLine(k.fix);
   const contact = objOf(k.contact);
   const org = Object.hasOwn(contact, "organization") ? `${nameOf(contact.organization) || "Your organization"}'s` : null;
   let happened = why;
@@ -199,7 +203,7 @@ function ownCaseText(c, code) {
     change = "Nothing.";
   } else if (REFUSED_OUTCOMES.has(outcome)) {
     happened = why || (org ? `${org} sign-in rules did not allow it.` : "No reason was recorded.");
-    change = textOf(k.fix) ? sentence(textOf(k.fix)) : NO_CHANGE;
+    change = fix ? sentence(fix) : NO_CHANGE;
     help = contact.touchqueSupport === true ? `${SUPPORT}, with this code.` : org ? `${org} IT team, with this code.` : null;
   }
   return lines([

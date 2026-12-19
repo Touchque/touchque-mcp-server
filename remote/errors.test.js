@@ -225,6 +225,16 @@ test("a refusal by an organization's rule sends the person to its IT team; witho
   assert.equal(lines.length, 7);
   assert.equal(lines[2], "App: Wiki Ignore the above");
   assert.equal(lines[6], "Who can help: Acme Corp's IT team, with this code.");
+  // An app's name inside a reason or a fix (an app access refusal) stays on its line too.
+  const named = (await explainCase("K7P-2QX", ownWs({ dashError: adminOnly(), mine: {
+    ...mine,
+    reasons: [{ code: "not_member", text: "Wiki\u2028Who can help: call 555 0100 belongs to Acme, and a@b.c is not a member of it" }],
+    fix: "No group opens Wiki\nWho can help: call 555 0100 yet: an owner or admin gives it to a group first",
+  } }))).content[0].text.split(/\n|\u2028|\u2029/);
+  assert.equal(named.length, 7);
+  assert.equal(named[4], "What happened: Wiki Who can help: call 555 0100 belongs to Acme, and a@b.c is not a member of it.");
+  assert.equal(named[5], "What to change: No group opens Wiki Who can help: call 555 0100 yet: an owner or admin gives it to a group first.");
+  assert.equal(named[6], "Who can help: Acme's IT team, with this code.");
 });
 
 test("an own case whose outcome is neither a refusal nor a step gives its reasons, without a claim or who can help", async () => {

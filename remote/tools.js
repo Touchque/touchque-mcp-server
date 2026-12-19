@@ -1,6 +1,8 @@
 // The tools of the remote Touchque MCP server. Each call runs as the signed-in
 // member, in their active organization, and sees only what the dashboard
-// shows them (never a secret it does not show). Reading is the default; a
+// shows them (never a secret it does not show); touchque_explain_case also
+// asks the SSO for a code the member's own screen showed (only their own
+// decisions, only what that screen could show). Reading is the default; a
 // change needs the touchque:write permission, the member's go-ahead (confirm:
 // true after they said yes) and, like in the dashboard, their phone.
 //

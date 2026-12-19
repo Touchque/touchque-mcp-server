@@ -105,7 +105,9 @@ The older instructions are still there too: `integrate_touchque`,
 | `touchque_help` | What Touchque is and which tool answers what |
 
 Every call runs as you, in your active organization, and sees only what the
-dashboard shows you.
+dashboard shows you. `touchque_explain_case` also explains a code one of your
+own sign-ins showed you: Touchque SSO answers from your own decisions only, and
+only with what your screen could show.
 
 ## Language support
 

@@ -1,9 +1,11 @@
 // Plain answers for touchque_explain_case. An error code (7K2-P9Q-XMA) or a
 // case code (K7P-2QX) becomes a few lines: the code, the product, when, what
 // happened and what to change, in the words the dashboard's dialogs use.
-// They are made from the organisation's view only (the dashboard backend's
-// GET /v1/errors/:code and GET /v1/cases/:code): never a stack, a host or the
-// name of a service inside Touchque.
+// They are made from the organisation's view (the dashboard backend's
+// GET /v1/errors/:code and GET /v1/cases/:code) or, for a code the person's
+// own screen showed, from the SSO's own-case answer (POST
+// /sso/mcp/touchque/case): never a stack, a host or the name of a service
+// inside Touchque.
 
 const errorTracker = require("../utils/errorTracker");
 
@@ -20,11 +22,17 @@ const SERVICES = {
   auth: "2FA API", "device-risk": "Device risk", engine: "Risk check", mcp: "Touchque MCP", staff: "Touchque",
 };
 
-// An approval decision's outcome and the check that decided it, as the dashboard's case dialog names them.
+// An approval or sign-in decision's outcome and the check that decided it, as the dashboard's case dialog names them.
 const OUTCOMES = {
   allow: "Allowed", step_up: "Number matching", step_up_waived: "Number matching waived", passkey: "Passkey required",
   deny: "Denied", unavailable: "Unavailable", prompt: "Phone asked", silent: "Silent (phone not asked)",
+  refused: "Refused", blocked: "Blocked", rejected: "Rejected on the phone", allowed: "Allowed", approved: "Approved",
+  asked: "Phone asked", prompted: "Phone asked",
 };
+// A person's own decision: the outcomes that refused them, and the ones where nothing failed (a step such as a phone
+// approval, or a success). Any other outcome is told as recorded, with no claim either way.
+const REFUSED_OUTCOMES = new Set(["refused", "blocked", "rejected", "deny", "refuse", "signed_out"]);
+const NOT_FAILED_OUTCOMES = new Set(["prompt", "silent", "asked", "prompted", "allow", "allowed", "approved", "recorded", "sign_in_again"]);
 const CHECKS = {
   risk_engine: "Risk engine", geo_policy: "Country rule", access_policy: "Access rule", push_decision: "Approval decision",
   silent_sign_in: "Silent sign-in", workspace_gates: "Workspace settings", freeze: "Approvals paused",
@@ -40,6 +48,7 @@ const PASS_LEAD = {
 const STUB = "This code was given during a burst of the same error: Touchque kept what failed and when, not the request itself.";
 const NO_CAUSE = "Touchque has no plain explanation for this error.";
 const NO_FIX = `Nothing known to change on your side. If it keeps happening, send this code to ${SUPPORT}.`;
+const NO_CHANGE = "Touchque did not work out a single change that would have let it through; the reasons say what to look at.";
 
 const textOf = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
 const objOf = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
@@ -47,6 +56,11 @@ const labelOf = (labels, key) => (typeof key === "string" && Object.hasOwn(label
 const humanize = (s) => String(s).replace(/[_.]+/g, " ").toLowerCase().replace(/^\w/, (c) => c.toUpperCase());
 const cut = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 const sentence = (s) => (/[.!?…]$/.test(s) ? s : `${s}.`);
+// A name an organization gave (its own, an app's), as one short line.
+const nameOf = (v) => {
+  const t = textOf(typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ") : v);
+  return t ? cut(t, 80) : null;
+};
 
 /** "2026-12-10 14:03 UTC", or null. */
 function when(at) {
@@ -98,11 +112,11 @@ function errorText(event) {
   ]);
 }
 
-/** A well-formed error code this workspace has no event for: who can open it, never whether it exists. */
-const errorNotFound = (shown) => `No error with the code ${shown} in this workspace. Codes Touchque shows can be opened by ${SUPPORT}.`;
+/** A well-formed error code neither this workspace nor the person's own sign-ins have: who can open it, never whether it exists. */
+const errorNotFound = (shown) => `No error with the code ${shown} in this workspace or among your own sign-ins. Codes Touchque shows can be opened by ${SUPPORT}.`;
 
-/** A case code this workspace has no decision or Touchque Login error page for. */
-const caseNotFound = (code) => `No decision or Touchque Login error page with the code ${code} in this workspace. Check the code with the person who saw it.`;
+/** A case code neither this workspace (a decision or a Touchque Login error page) nor the person's own sign-ins have. */
+const caseNotFound = (code) => `No decision or Touchque Login error page with the code ${code} in this workspace or among your own sign-ins. Check the code with the person who saw it.`;
 
 // The product an approval decision belongs to, by its log type.
 const caseProduct = (type) => (typeof type !== "string" ? null : type.startsWith("DEVICE_RISK") ? "Device risk" : type.startsWith("AGENT_") ? "AI agents" : "2FA API");
@@ -142,7 +156,7 @@ function decisionText(c, code) {
   if (cf.wouldPass && changes.length) change = `${labelOf(PASS_LEAD, outcome) || "Would have passed"} with ${changes.join(" and ")}.`;
   else if (textOf(cf.text)) change = sentence(textOf(cf.text));
   else if (outcome === "allow" || outcome === "silent") change = "Nothing.";
-  else change = "Touchque did not work out a single change that would have let it through; the reasons say what to look at.";
+  else change = NO_CHANGE;
   const requestStatus = textOf(objOf(c.request).status);
   return lines([
     ["Case code", textOf(c.code) || code],
@@ -164,4 +178,39 @@ function caseText(c, code) {
   return k.kind === "sign_in_error" ? signInErrorText(k, code) : decisionText(k, code);
 }
 
-module.exports = { errorText, caseText, errorNotFound, caseNotFound };
+/**
+ * A code the person's own screen showed (POST /sso/mcp/touchque/case → { case }), with no more than that screen could
+ * show: when, the app, the outcome, plain reasons, what would have let it through and who can help. A refusal names who
+ * can help: Touchque support for a decision of Touchque's own, the organization's IT team for its rules. A step such as
+ * a phone approval, or a success, says nothing failed; any other outcome gives its reasons and makes no claim.
+ */
+function ownCaseText(c, code) {
+  const k = objOf(c);
+  const outcome = textOf(k.outcome);
+  const reasons = (Array.isArray(k.reasons) ? k.reasons : []).map((r) => textOf(objOf(r).text) || textOf(objOf(r).code)).filter(Boolean);
+  const why = reasons.length ? sentence(cut(reasons.join("; "), 1200)) : null;
+  const contact = objOf(k.contact);
+  const org = Object.hasOwn(contact, "organization") ? `${nameOf(contact.organization) || "Your organization"}'s` : null;
+  let happened = why;
+  let change = null;
+  let help = null;
+  if (NOT_FAILED_OUTCOMES.has(outcome)) {
+    happened = outcome === "prompt" && why ? `Nothing failed. Why the phone was asked: ${why}` : "Nothing failed.";
+    change = "Nothing.";
+  } else if (REFUSED_OUTCOMES.has(outcome)) {
+    happened = why || (org ? `${org} sign-in rules did not allow it.` : "No reason was recorded.");
+    change = textOf(k.fix) ? sentence(textOf(k.fix)) : NO_CHANGE;
+    help = contact.touchqueSupport === true ? `${SUPPORT}, with this code.` : org ? `${org} IT team, with this code.` : null;
+  }
+  return lines([
+    ["Code", textOf(k.code) || code],
+    ["When", when(k.at)],
+    ["App", nameOf(k.app)],
+    ["Outcome", outcome ? labelOf(OUTCOMES, outcome) || humanize(outcome) : null],
+    ["What happened", happened],
+    ["What to change", change],
+    ["Who can help", help],
+  ]);
+}
+
+module.exports = { errorText, caseText, errorNotFound, caseNotFound, ownCaseText };

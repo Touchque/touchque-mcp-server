@@ -133,7 +133,7 @@ const TOOLS = [
   },
   {
     name: "touchque_explain_case",
-    description: "Explains a Touchque code in plain words: a case code (like K7P-2QX) from a refused sign-in, an approval or a Touchque Login error page, or an error code (like 7K2-P9Q-XMA; older TQ- and OR- codes still work): what happened, what to change, when and in which product.",
+    description: "Explains a Touchque code in plain words: a case code (like K7P-2QX) or an error code (like 7K2-P9Q-XMA; older TQ- and OR- codes still work) shown with a refused sign-in or request, or an error. Owners and admins open their workspace's codes; anyone can open the codes their own sign-ins showed. Says what happened, what to change, when and in which product.",
     inputSchema: { type: "object", properties: { code: STR }, required: ["code"] },
     annotations: { readOnlyHint: true, title: "Explain a case or error code" },
   },
@@ -901,15 +901,26 @@ async function call(name, args, ws, core, config) {
   if (name === "touchque_check_integration") return text(await checkIntegration(ws, args, core));
 
   if (name === "touchque_explain_case") {
-    // A code that is not this workspace's answers in words too; Touchque's other refusals stay errors.
-    const notHere = (err) => err instanceof WorkspaceError && err.status === 404;
+    // The workspace's codes for its owners and admins; a code the person's own screen showed, for anyone (the SSO).
+    // A code found in neither answers in words too; Touchque's other refusals stay errors.
+    const askOwn = (err) => err instanceof WorkspaceError && (err.status === 404 || (err.status === 403 && (err.code === "admin_only" || err.code === "not_a_member")));
+    const own = async (shown) => {
+      try {
+        return ((await ws.postSso("/sso/mcp/touchque/case", { code: shown })) || {}).case || null;
+      } catch (err) {
+        if (err instanceof WorkspaceError && err.status === 404) return null;
+        throw err;
+      }
+    };
     const event = errorTracker.parseCode(String(args.code || ""));
     if (event) {
+      const formatted = errorTracker.formatCode(event);
       try {
         return text(explain.errorText(((await ws.dash("GET", `/v1/errors/${event}`)) || {}).event));
       } catch (err) {
-        if (notHere(err)) return text(explain.errorNotFound(errorTracker.formatCode(event)));
-        throw err;
+        if (!askOwn(err)) throw err;
+        const mine = await own(formatted);
+        return text(mine ? explain.ownCaseText(mine, formatted) : explain.errorNotFound(formatted));
       }
     }
     const c = String(args.code || "").trim().toUpperCase();
@@ -918,7 +929,10 @@ async function call(name, args, ws, core, config) {
     try {
       return text(explain.caseText(((await ws.dash("GET", `/v1/cases/${encodeURIComponent(code)}`)) || {}).case, code));
     } catch (err) {
-      if (notHere(err)) return text(explain.caseNotFound(code));
+      if (!askOwn(err)) throw err;
+      const mine = await own(code);
+      if (mine) return text(explain.ownCaseText(mine, code));
+      if (err.status === 404) return text(explain.caseNotFound(code));
       throw err;
     }
   }

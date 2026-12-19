@@ -2,6 +2,14 @@
 
 
 
+## 4.8.6
+
+- touchque_explain_case also explains the codes a person's own sign-ins showed, whatever their role. When the
+  workspace has no such code, or the person is not an owner or admin, it asks the SSO
+  (POST /sso/mcp/touchque/case). The SSO answers only from the person's own decisions, with what their screen
+  could show: when, the app, the outcome, plain reasons, what would have let it through and who can help. A step
+  such as a phone approval says nothing failed. The not-found texts say "or among your own sign-ins".
+
 ## 4.8.5 (2026-12-09)
 
 - Error codes have one form for every product and organisation: 9 characters shown as 7K2-P9Q-XMA, without

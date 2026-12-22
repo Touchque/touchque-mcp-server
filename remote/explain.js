@@ -156,6 +156,15 @@ function signInErrorText(c, code) {
   ]);
 }
 
+/**
+ * Whether a decision was opened by the case code the caller of /login/request got, for a request whose phone showed a
+ * code of its own (the request's events name it). Whoever started the request holds this one, so it confirms nothing to
+ * the person on the phone.
+ */
+const heldByCaller = (c, shown) => Boolean(textOf(c.requestId) && codeLabel(shown) === "Case code"
+  && Array.isArray(c.timeline) && c.timeline.some((t) => objOf(t).type === "LOGIN_REQUEST_PHONE_CODE"));
+const NOT_PHONES_CODE = "Your server got this code with the request; the person's phone shows a different one. It does not confirm that a request is genuine: ask the person for the code on their phone.";
+
 /** An approval decision: the outcome, the check that decided, the reasons and what would have passed. */
 function decisionText(c, code) {
   const outcome = textOf(c.outcome);
@@ -179,6 +188,7 @@ function decisionText(c, code) {
     ["Who", textOf(c.externalUsername)],
     ["Outcome", outcome ? labelOf(OUTCOMES, outcome) || humanize(outcome) : null],
     ["Decided by", textOf(c.decidedBy) ? labelOf(CHECKS, c.decidedBy) || humanize(c.decidedBy) : null],
+    [null, heldByCaller(c, shown) ? NOT_PHONES_CODE : null],
     ["What happened", happened],
     ["What to change", change],
     ["Approval request", requestStatus ? requestStatus.replace(/_/g, " ").toLowerCase() : null],

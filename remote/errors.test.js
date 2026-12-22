@@ -390,6 +390,32 @@ test("a decision's case code says the outcome, the check that decided, why and w
   ].join("\n"));
 });
 
+test("the case code a server got with its request confirms nothing once the phone showed a code of its own", async () => {
+  const at = "2026-12-20T11:00:00.000Z";
+  const decision = (over = {}) => recordingWs({ case: {
+    code: "K7P-2QX", at, type: "RISK_DECISION", externalUsername: "ada@example.com", requestId: "lr_7",
+    outcome: "step_up", decidedBy: "risk_engine", inputs: {}, evaluators: [], reasons: [], counterfactual: null, request: { status: "PENDING" },
+    timeline: [
+      { at, type: "RISK_DECISION", note: null, caseCode: "K7P-2QX" },
+      { at: "2026-12-20T11:00:01.000Z", type: "LOGIN_REQUEST_PHONE_CODE", note: null, caseCode: "R4T-8KW" },
+    ],
+    ...over,
+  } });
+  const say = "Your server got this code with the request; the person's phone shows a different one. It does not confirm that a request is genuine: ask the person for the code on their phone.";
+  const text = async (ws, code = "K7P-2QX") => (await explainCase(code, ws)).content[0].text;
+
+  const told = await text(decision());
+  assert.ok(told.split("\n").includes(say), told);
+  // The phone's own code is not repeated: whoever asks holds the other one.
+  assert.ok(!told.includes("R4T-8KW"), told);
+
+  // An older request's phone showed this same code, and a refused request reached no phone.
+  assert.ok(!(await text(decision({ timeline: [{ at, type: "RISK_DECISION", note: null, caseCode: "K7P-2QX" }] }))).includes(say));
+  assert.ok(!(await text(decision({ requestId: null }))).includes(say));
+  // A refusal's error code is no request's code, whatever else happened to the request.
+  assert.ok(!(await text(decision({ code: "7K2-P9Q-XMA" }), "7K2-P9Q-XMA")).includes(say));
+});
+
 test("a Touchque Login error page's code says what the person saw, why, what to change and the app, not where they were", async () => {
   const ws = recordingWs({ case: {
     kind: "sign_in_error", product: "touchque_login", code: "M4N-8RT", at: "2026-12-10T10:00:00.000Z", externalUsername: null,

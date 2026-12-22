@@ -40,7 +40,7 @@ const {
 // resort for the least-capable client.
 
 const { version: PACKAGE_VERSION } = require("./package.json");
-const { agentFromEnv, approvalAfter, describeApproval, shownAnswer, errorCodeOf } = require("./agent");
+const { agentFromEnv, approvalAfter, describeApproval, shownAnswer, codeText } = require("./agent");
 
 // Touchque as a tool for an AI agent (agent.js): with TQ_AGENT_ID and
 // TQ_AGENT_KEY set (the agent's own identity from tq.agents.create, never a
@@ -870,11 +870,11 @@ NEW IN SDK 4.0.0 (Node, Python, PHP, Go; @touchque/web 1.5.0, @touchque/react
     challengeCode to the user before the wait; the phone asks for it. Only for
     jobs, CLIs, bots and sockets — in a web route use the step-up guard or the
     relay, whose first answer already carries the number.
-  - "Why?" codes: a refusal (a workspace rule, a risk block, a limit,
-    interactive_required) names an error code (7K2-P9Q-XMA) and plain reasons
-    (never a score). Show that code with the refusal, so the workspace's team
-    can open it in the dashboard. The short caseCode (K7P-2QX) of a pending or
-    approved answer is a reference for your logs: never show it to a person.
+  - "Why?" case codes: every decision names a short caseCode (K7P-2QX) and
+    plain reasons (never a score). Show the code with refusals so support can
+    look the decision up in the dashboard. On a pending or approved answer it
+    is a reference for your logs: never show it to a person. When something
+    broke, the answer names an error code (7K2-P9Q-XMA) instead.
   - Silent sign-ins: risk.check plus @touchque/web's browserKey let a known
     browser skip the push when nothing is new.
   - Never Locked Out: tq.recovery (setVouchers, start, status) moves a user to
@@ -885,7 +885,7 @@ NEW IN SDK 4.0.0 (Node, Python, PHP, Go; @touchque/web 1.5.0, @touchque/react
     provisional / revoked on the approval.
   - Browser (@touchque/web / @touchque/react, not bundled here): a drop-in
     <touchque-approval> element and <TouchqueApproval> dialog (number, passkey,
-    offline QR, errors and refusals with their error code) and passkeys.autofill().
+    offline QR, refusals and errors with their code) and passkeys.autofill().
 
 If your client supports MCP prompts, four ready-made instruction sets are
 also available: integrate_touchque (step-by-step wizard, push/passkey),
@@ -1279,8 +1279,8 @@ async function callTool(request) {
       try {
         return { content: [{ type: "text", text: await callAgentTool(name, args || {}) }] };
       } catch (err) {
-        // A refusal (a rule, a limit, interactive_required) names its error code; a case code is never a failure's.
-        return { isError: true, content: [{ type: "text", text: `Touchque refused it (${err.code || err.status || "error"}): ${err.message}${errorCodeOf(err.caseCode) ? ` Error code: ${err.caseCode}.` : ""}` }] };
+        // A refusal (a rule, a limit, interactive_required) names its case code, a failure its error code.
+        return { isError: true, content: [{ type: "text", text: `Touchque refused it (${err.code || err.status || "error"}): ${err.message}${codeText(err.caseCode) ? ` ${codeText(err.caseCode)}.` : ""}` }] };
       }
     }
 

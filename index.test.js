@@ -763,10 +763,11 @@ test("touchque_help and the prompts teach SDK 4.0.0", async () => {
     assert.match(text, /onChallenge/);
     assert.match(text, /github\.com\/Touchque\/touchque-go\/v4/);
     assert.match(text, /caseCode/);
-    // A refusal shows its error code; the short caseCode of other answers is never shown to a person.
-    assert.match(text, /a refusal \(a workspace rule, a risk block, a limit,\s+interactive_required\) names an error code \(7K2-P9Q-XMA\)/);
+    // A refusal shows its case code; the caseCode of a pending or approved answer is never shown to a person.
+    assert.match(text, /every decision names a short caseCode \(K7P-2QX\)/);
+    assert.match(text, /Show the code with refusals/);
     assert.match(text, /never show it to a person/);
-    assert.doesNotMatch(text, /every decision names a short caseCode/);
+    assert.match(text, /When something\s+broke, the answer names an error code \(7K2-P9Q-XMA\) instead/);
     const prompt = await client.getPrompt({ name: "integrate_touchque" });
     const body = prompt.messages.map((m) => m.content.text).join("\n");
     assert.match(body, /tq\.actionTypes\.define\('SEND_MONEY'/);
@@ -828,8 +829,8 @@ async function stubApi(publicKey) {
       seen.push({ method: req.method, url: req.url, body });
       if (req.url === "/agents/me") return send(200, { id: "agt_abcdefghijkmnpqrstuv", name: "Invoice bot", allowedTypes: ["PAY_INVOICE"] });
       if (req.method === "POST" && req.url === "/agents/approvals") {
-        if (body.type === "OLD_REFUSAL") return send(403, { code: "type_not_allowed", error: "This agent may not ask approvals for that", caseCode: "K7Q-2ZP" });
-        if (body.type !== "PAY_INVOICE") return send(403, { code: "type_not_allowed", error: "This agent may not ask approvals for that", caseCode: "7K2-P9Q-XMA" });
+        if (body.type === "BROKEN") return send(500, { code: "server_error", error: "Internal Server Error", caseCode: "7K2-P9Q-XMA" });
+        if (body.type !== "PAY_INVOICE") return send(403, { code: "type_not_allowed", error: "This agent may not ask approvals for that", caseCode: "K7Q-2ZP" });
         const s = { approvalId: crypto.randomUUID(), status: "pending", presence: "interactive", challengeCode: "47", expiresAt: new Date(Date.now() + 300000).toISOString(), caseCode: "K7P-2QX" };
         approvals.set(s.approvalId, s);
         return send(201, s);
@@ -890,16 +891,20 @@ test("with the agent's identity, the agent tools ask the phone and hand back the
         Object.assign(api.approvals.get(id), { status, challengeCode: undefined, caseCode });
         return (await client.callTool({ name: "touchque_get_approval", arguments: { approvalId: id, waitSeconds: 0 } })).content[0].text;
       };
-      for (const status of ["expired", "stale", "redeemed", "rejected", "revoked", "blocked"]) {
+      for (const status of ["expired", "stale", "redeemed", "rejected", "revoked"]) {
         const text = await answerAs(status);
         assert.match(text, new RegExp(`Ended \\(${status}\\)`));
         assert.doesNotMatch(text, /Case code|Error code|caseCode|K7P-2QX/, status);
       }
-      // Only Touchque's refusal (blocked) names a code, and only its error code; the person's own no or take-back names none.
-      const blocked = await answerAs("blocked", "7K2-P9Q-XMA");
-      assert.match(blocked, /\nError code: 7K2-P9Q-XMA\.\n/);
-      assert.match(blocked, /"caseCode": "7K2-P9Q-XMA"/);
-      for (const status of ["rejected", "revoked"]) assert.doesNotMatch(await answerAs(status, "7K2-P9Q-XMA"), /Error code|caseCode|7K2-P9Q-XMA/, status);
+      // Only Touchque's refusal (blocked) names a code, once in the text: a case code when it was stopped, an error code
+      // when something broke. The person's own no or take-back names none.
+      const blocked = await answerAs("blocked");
+      assert.match(blocked, /\nCase code: K7P-2QX\.\n/);
+      assert.match(blocked, /"caseCode": "K7P-2QX"/);
+      assert.doesNotMatch(blocked, /Error code/);
+      const broke = await answerAs("blocked", "7K2-P9Q-XMA");
+      assert.match(broke, /\nError code: 7K2-P9Q-XMA\.\n/);
+      assert.doesNotMatch(broke, /Case code/);
       // A mandate waiting for the phone names no code either, nor one read back.
       const mandate = (await client.callTool({ name: "touchque_request_mandate", arguments: { user: "jane@example.com", type: "PAY_INVOICE", maxCount: 3, maxTotal: { currency: "TRY", amount: "900.00" } } })).content[0].text;
       assert.match(mandate, /Type 52 in the Touchque app/);
@@ -909,13 +914,13 @@ test("with the agent's identity, the agent tools ask the phone and hand back the
       assert.match(readBack, /"status": "active"/);
       assert.doesNotMatch(readBack, /caseCode|K7P-2QX/);
 
-      // A refused call names its error code; an older refusal's case code is never shown.
+      // A refused call names its case code, one that broke its error code.
       const refused = await client.callTool({ name: "touchque_request_approval", arguments: { user: "jane@example.com", type: "SEND_MONEY", authorizationDetails: [] } });
       assert.equal(refused.isError, true);
-      assert.match(refused.content[0].text, /type_not_allowed.*Error code: 7K2-P9Q-XMA\./);
-      const older = await client.callTool({ name: "touchque_request_approval", arguments: { user: "jane@example.com", type: "OLD_REFUSAL", authorizationDetails: [] } });
-      assert.equal(older.isError, true);
-      assert.doesNotMatch(older.content[0].text, /K7Q-2ZP|Case code|Error code/);
+      assert.match(refused.content[0].text, /type_not_allowed.* Case code: K7Q-2ZP\.$/);
+      const failed = await client.callTool({ name: "touchque_request_approval", arguments: { user: "jane@example.com", type: "BROKEN", authorizationDetails: [] } });
+      assert.equal(failed.isError, true);
+      assert.match(failed.content[0].text, /server_error.* Error code: 7K2-P9Q-XMA\.$/);
     });
   } finally {
     api.server.close();

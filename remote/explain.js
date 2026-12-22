@@ -186,6 +186,8 @@ function decisionText(c, code) {
 }
 
 const PLATFORMS = { ios: "iPhone", android: "Android" };
+// Genuine says who sent a request, not who started it: someone with the person's password can start one.
+const ONLY_THEIR_OWN = "Someone else may have started it: it is to be approved only by the person who started it.";
 const statusText = (v) => (textOf(v) ? textOf(v).replace(/_/g, " ").toLowerCase() : null);
 // Who said no to a rejected request (rejectedBy): the person's own no, or a refusal after they answered.
 const REJECTED_BY = { user: "on the phone", risk_engine: "by the risk check", server: "by Touchque" };
@@ -206,7 +208,7 @@ function requestText(c, code) {
     ["When", when(c.at)],
     ["Who", textOf(c.externalUsername)],
     ["Action", textOf(c.action)],
-    [null, "Genuine: this workspace sent this request to the person's phone."],
+    [null, `Genuine: this workspace sent this request to the person's phone. ${ONLY_THEIR_OWN}`],
     ["Status", by ? `${status} ${by}` : status],
     ["Number shown", textOf(c.numberShown)],
     ["Phone", platform ? labelOf(PLATFORMS, platform) || platform : null],
@@ -265,7 +267,7 @@ function ownCaseText(c, code) {
       [codeLabel(shown), shown],
       ["When", when(k.at)],
       ["App", nameOf(k.app)],
-      [null, k.kind === "email" ? `Genuine: ${sender} sent this email to you.` : `Genuine: ${sender} sent this request to your phone.`],
+      [null, k.kind === "email" ? `Genuine: ${sender} sent this email to you.` : `Genuine: ${sender} sent this request to your phone. ${ONLY_THEIR_OWN}`],
       ["Status", statusText(k.status)],
     ]);
   }

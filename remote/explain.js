@@ -221,11 +221,15 @@ function caseText(c, code) {
  */
 function helpOf(k) {
   const contact = objOf(k.contact);
-  let from = k.helpFrom === "organization" || k.helpFrom === "touchque" ? k.helpFrom : null;
+  // An email's answer names its sender as from.
+  const named = k.helpFrom || k.from;
+  let from = named === "organization" || named === "touchque" ? named : null;
   if (!from && contact.touchqueSupport === true) from = "touchque";
   if (!from && Object.hasOwn(contact, "organization")) from = "organization";
   if (from !== "organization") return { from, org: null };
-  return { from, org: `${nameOf(k.organization) || nameOf(contact.organization) || "Your organization"}'s` };
+  // The organization's name, as itself or as { name }.
+  const org = nameOf(k.organization) || nameOf(objOf(k.organization).name) || nameOf(contact.organization);
+  return { from, org: `${org || "Your organization"}'s` };
 }
 
 /**
@@ -241,6 +245,14 @@ function ownCaseText(c, code) {
   const { from, org } = helpOf(k);
   const sender = org ? org.replace(/'s$/, "") : "Touchque";
   if (k.kind === "request" || k.kind === "email") {
+    const what = k.kind === "email" ? "an email" : "a request";
+    // The code is real but was sent to someone else: the one in hand is not to be trusted.
+    if (k.genuine === false) {
+      return lines([
+        [codeLabel(shown), shown],
+        [null, `Not confirmed: this code belongs to ${what} sent to someone else. Treat the one you have as suspicious: do not approve it or open its links, and tell your IT team.`],
+      ]);
+    }
     return lines([
       [codeLabel(shown), shown],
       ["When", when(k.at)],

@@ -9,7 +9,8 @@
   (GET /v1/cases/:code), then as an error event, then among the person's own sign-ins. A case code (K7P-2QX) came
   with a phone request or an email: a phone request of the workspace says it is genuine, when, to whom, the action,
   where it stands and the phone; older decision codes keep opening. Each answer labels its code "Error code" or
-  "Case code"; the person's own codes name who can help from the answer's helpFrom and organization. The tool
+  "Case code"; the person's own codes name who can help from the answer's helpFrom and organization. An email's
+  code sent to someone else is not confirmed: the one in hand is to be treated as suspicious. The tool
   description, the guide line and the not-found texts say what each kind is and who opens it.
 - The agent tools name a code only when Touchque refused the request (blocked), and only its error code, in the
   text and in the JSON under it; the person's own no (rejected) or take-back (revoked) names none, nor does

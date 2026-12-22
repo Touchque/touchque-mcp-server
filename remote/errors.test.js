@@ -297,6 +297,15 @@ test("who can help comes from the answer's helpFrom and organization; a request'
   assert.equal(request, ["Case code: R4T-8KW", "When: 2026-12-20 11:00 UTC", "App: Acme Wiki", "Genuine: Acme sent this request to your phone.", "Status: pending"].join("\n"));
   const email = (await explainCase("M4N-8RT", ownWs({ dashError: notInWorkspace(), mine: { kind: "email", code: "M4N-8RT", at: "2026-12-20T11:00:00.000Z" } }))).content[0].text;
   assert.equal(email, ["Case code: M4N-8RT", "When: 2026-12-20 11:00 UTC", "Genuine: Touchque sent this email to you."].join("\n"));
+  // An organization's email names it ({ name }, sent for it), and a code of an email sent to someone else is not confirmed.
+  const orgEmail = (await explainCase("M4N-8RT", ownWs({
+    dashError: notInWorkspace(), mine: { kind: "email", code: "M4N-8RT", genuine: true, at: "2026-12-20T11:00:00.000Z", from: "organization", organization: { name: "Acme" } },
+  }))).content[0].text;
+  assert.match(orgEmail, /^Genuine: Acme sent this email to you\.$/m);
+  const elsewhere = (await explainCase("M4N-8RT", ownWs({
+    dashError: notInWorkspace(), mine: { kind: "email", code: "M4N-8RT", genuine: false, reason: "sent_to_someone_else" },
+  }))).content[0].text;
+  assert.equal(elsewhere, ["Case code: M4N-8RT", "Not confirmed: this code belongs to an email sent to someone else. Treat the one you have as suspicious: do not approve it or open its links, and tell your IT team."].join("\n"));
 });
 
 test("an own case whose outcome is neither a refusal nor a step gives its reasons, without a claim or who can help", async () => {

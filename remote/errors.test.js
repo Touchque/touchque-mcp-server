@@ -21,22 +21,63 @@ function recordingWs(answer = { ok: true }) {
   return { calls, dash: async (method, path) => { calls.push([method, path]); return answer; } };
 }
 
-test("an error code is read from /v1/errors by its stored form, however it was typed", async () => {
+test("an error code is asked of the workspace's refusals, then read from /v1/errors, by its stored form however it was typed", async () => {
   const ws = recordingWs({ event: { code: "7K2P9QXMA", service: "auth" } });
   const r = await callTool("touchque_explain_case", { code: " 7k2-p9q-xma " }, ws, {}, cfg);
   assert.match(r.content[0].text, /^Error code: 7K2-P9Q-XMA$/m);
   for (const typed of ["7K2P9QXMA", "7k2 p9q xma", "or-7k2p-9qxm", "TQ-7K2P-9QXM", "TQ7K2P9QXM"]) await callTool("touchque_explain_case", { code: typed }, ws, {}, cfg);
-  assert.deepEqual(ws.calls, [["GET", "/v1/errors/7K2P9QXMA"], ["GET", "/v1/errors/7K2P9QXMA"], ["GET", "/v1/errors/7K2P9QXMA"],
-    ["GET", "/v1/errors/OR7K2P9QXM"], ["GET", "/v1/errors/TQ7K2P9QXM"], ["GET", "/v1/errors/TQ7K2P9QXM"]]);
+  const both = [["GET", "/v1/cases/7K2P9QXMA"], ["GET", "/v1/errors/7K2P9QXMA"]];
+  // An older TQ- or OR- code was only ever an error event's.
+  assert.deepEqual(ws.calls, [...both, ...both, ...both, ["GET", "/v1/errors/OR7K2P9QXM"], ["GET", "/v1/errors/TQ7K2P9QXM"], ["GET", "/v1/errors/TQ7K2P9QXM"]]);
 });
 
-test("a decision code still goes to /v1/cases; anything else is refused", async () => {
+test("an error code the workspace refused with opens as that decision, labelled Error code", async () => {
+  const ws = recordingWs({ case: {
+    code: "7K2-P9Q-XMA", at: "2026-12-20T09:00:00.000Z", type: "LOGIN_REQUEST_POLICY_DENIED", externalUsername: "ada@example.com",
+    outcome: "deny", decidedBy: "access_policy", reasons: [{ code: "access_policy", text: "An access rule of the workspace denies this request" }],
+    counterfactual: null, request: null,
+  } });
+  const t = (await explainCase("7k2p9qxma", ws)).content[0].text;
+  assert.deepEqual(ws.calls, [["GET", "/v1/cases/7K2P9QXMA"]]);
+  assert.equal(t, [
+    "Error code: 7K2-P9Q-XMA",
+    "Product: 2FA API",
+    "When: 2026-12-20 09:00 UTC",
+    "Who: ada@example.com",
+    "Outcome: Denied",
+    "Decided by: Access rule",
+    "What happened: An access rule of the workspace denies this request.",
+    "What to change: Touchque did not work out a single change that would have let it through; the reasons say what to look at.",
+  ].join("\n"));
+});
+
+test("a case code still goes to /v1/cases; anything else is refused", async () => {
   const ws = recordingWs();
   await callTool("touchque_explain_case", { code: "k7p2qx" }, ws, {}, cfg);
   assert.deepEqual(ws.calls, [["GET", "/v1/cases/K7P-2QX"]]);
   const bad = await callTool("touchque_explain_case", { code: "nope" }, ws, {}, cfg);
   assert.equal(bad.isError, true);
-  assert.equal(bad.content[0].text, "A case code looks like K7P-2QX; an error code like 7K2-P9Q-XMA (older TQ- and OR- codes still work).");
+  assert.equal(bad.content[0].text, "An error code (what failed) looks like 7K2-P9Q-XMA, older ones TQ-7K2P-9QXM; a case code (a phone request's or an email's) looks like K7P-2QX.");
+});
+
+test("a phone request's case code says the request is genuine, when, to whom, where it stands and the phone", async () => {
+  const ws = recordingWs({ case: {
+    kind: "request", code: "R4T-8KW", at: "2026-12-20T11:00:01.000Z", type: "LOGIN_REQUEST_PHONE_CODE", externalUsername: "ada@example.com",
+    requestId: "lr-9", action: "WITHDRAW", status: "CONFIRMED", numberShown: "47", phone: { platform: "ios" },
+    outcome: "prompt", reasons: [{ code: "new_device", text: "A device seen for the first time" }], timeline: [],
+  } });
+  assert.equal((await explainCase("r4t8kw", ws)).content[0].text, [
+    "Case code: R4T-8KW",
+    "Product: 2FA API",
+    "When: 2026-12-20 11:00 UTC",
+    "Who: ada@example.com",
+    "Action: WITHDRAW",
+    "Genuine: this workspace sent this request to the person's phone.",
+    "Status: confirmed",
+    "Number shown: 47",
+    "Phone: iPhone",
+    "Why the phone was asked: A device seen for the first time.",
+  ].join("\n"));
 });
 
 test("a failure of the server itself names its code, an event of the MCP product; Touchque's 5xx names Touchque's", async () => {
@@ -45,7 +86,7 @@ test("a failure of the server itself names its code, an event of the MCP product
     const broken = { dash: async () => { throw new TypeError("x is not a function"); } };
     const own = await callTool("touchque_explain_case", { code: "7K2-P9Q-XMA" }, broken, {}, cfg);
     assert.equal(own.isError, true);
-    const shown = /Reference: ([A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3})\b/.exec(own.content[0].text);
+    const shown = /Error code: ([A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3})\b/.exec(own.content[0].text);
     assert.ok(shown, own.content[0].text);
     const queued = errorTracker._internals.queue.find((q) => errorTracker.formatCode(q.event.code) === shown[1]);
     assert.equal(queued.event.service, "mcp");
@@ -54,7 +95,10 @@ test("a failure of the server itself names its code, an event of the MCP product
     assert.deepEqual(queued.event.data, { tool: "touchque_explain_case" });
     const refused = { dash: async () => { throw new WorkspaceError(500, "server_error", "Internal Server Error", { caseCode: "AAA-HBB-BHC" }); } };
     const theirs = await callTool("touchque_explain_case", { code: "7K2-P9Q-XMA" }, refused, {}, cfg);
-    assert.match(theirs.content[0].text, /Reference: AAA-HBB-BHC/);
+    assert.match(theirs.content[0].text, /Error code: AAA-HBB-BHC/);
+    // A failure names only an error code: an older refusal's case code is never shown with it.
+    const older = { dash: async () => { throw new WorkspaceError(403, "forbidden", "Not allowed", { caseCode: "K7P-2QX" }); } };
+    assert.doesNotMatch((await callTool("touchque_explain_case", { code: "K7P-2QX" }, older, {}, cfg)).content[0].text, /K7P-2QX\n|Error code|Reference/);
   } finally {
     errorTracker._internals._reset();
     errorTracker.configure({ url: null, secret: null });
@@ -77,6 +121,8 @@ test("answers carry the request id, a valid incoming one kept", async () => {
 });
 
 const explainCase = async (code, ws) => (await callTool("touchque_explain_case", { code }, ws, {}, cfg));
+const ERROR_NOT_FOUND = "No error or refusal with the error code 7K2-P9Q-XMA in this workspace or among your own sign-ins. An error code names what failed: the IT team of the organization whose rules refused it opens it (dashboard → the organization → Look up a case), and Touchque support (support.touchque.com) opens Touchque's own errors.";
+const CASE_NOT_FOUND = "No phone request, email or decision with the case code K7P-2QX in this workspace or among your own sign-ins. A case code confirms that a phone request or an email is genuine: the IT team of the organization that sent it checks it (dashboard → the organization → Look up a case), and Touchque support (support.touchque.com) checks Touchque's own. Check the code with the person who saw it.";
 
 test("an error code is answered in plain words: the code, the product, when, what happened and what to change", async () => {
   const ws = recordingWs({ event: {
@@ -128,9 +174,9 @@ test("a code that is not this workspace's says who can open it; Touchque's other
   });
   const r = await explainCase("7k2p9qxma", notHere("error_not_found", "No error with this code in this workspace."));
   assert.equal(r.isError, undefined);
-  assert.equal(r.content[0].text, "No error with the code 7K2-P9Q-XMA in this workspace or among your own sign-ins. Codes Touchque shows can be opened by Touchque support (support.touchque.com).");
+  assert.equal(r.content[0].text, ERROR_NOT_FOUND);
   const c = await explainCase("k7p2qx", notHere("case_not_found", "No decision with this code in this workspace."));
-  assert.equal(c.content[0].text, "No decision or Touchque Login error page with the code K7P-2QX in this workspace or among your own sign-ins. Check the code with the person who saw it.");
+  assert.equal(c.content[0].text, CASE_NOT_FOUND);
   const asked = [];
   const refused = await explainCase("7K2-P9Q-XMA", {
     dash: async () => { throw new WorkspaceError(403, "forbidden", "Not allowed"); },
@@ -169,7 +215,7 @@ test("a member's own code opens from the SSO when the workspace refuses them: a 
   assert.deepEqual(ws.calls, [["GET", "/v1/cases/AXD-MSH"]]);
   assert.deepEqual(ws.asked, [["/sso/mcp/touchque/case", { code: "AXD-MSH" }]]);
   assert.equal(r.content[0].text, [
-    "Code: AXD-MSH",
+    "Case code: AXD-MSH",
     "When: 2026-12-10 08:15 UTC",
     "App: Touchque Developer Dashboard",
     "Outcome: Phone asked",
@@ -177,7 +223,7 @@ test("a member's own code opens from the SSO when the workspace refuses them: a 
     "What to change: Nothing.",
   ].join("\n"));
   const member = ownWs({ dashError: new WorkspaceError(403, "not_a_member", "Not a member of this organization"), mine: { code: "AXD-MSH", outcome: "silent", reasons: [], contact: { touchqueSupport: true } } });
-  assert.equal((await explainCase("axdmsh", member)).content[0].text, "Code: AXD-MSH\nOutcome: Silent (phone not asked)\nWhat happened: Nothing failed.\nWhat to change: Nothing.");
+  assert.equal((await explainCase("axdmsh", member)).content[0].text, "Case code: AXD-MSH\nOutcome: Silent (phone not asked)\nWhat happened: Nothing failed.\nWhat to change: Nothing.");
   assert.deepEqual(member.asked, [["/sso/mcp/touchque/case", { code: "AXD-MSH" }]]);
 });
 
@@ -187,10 +233,10 @@ test("an error code of the person's own refusal on a Touchque app sends them to 
     reasons: [{ code: "risk_blocked", text: "The risk check blocked this sign-in" }], fix: null, contact: { touchqueSupport: true },
   } });
   const t = (await explainCase("7k2 p9q xma", ws)).content[0].text;
-  assert.deepEqual(ws.calls, [["GET", "/v1/errors/7K2P9QXMA"]]);
+  assert.deepEqual(ws.calls, [["GET", "/v1/cases/7K2P9QXMA"], ["GET", "/v1/errors/7K2P9QXMA"]]);
   assert.deepEqual(ws.asked, [["/sso/mcp/touchque/case", { code: "7K2-P9Q-XMA" }]]);
   assert.equal(t, [
-    "Code: 7K2-P9Q-XMA",
+    "Error code: 7K2-P9Q-XMA",
     "When: 2026-12-18 21:40 UTC",
     "App: Touchque Developer Dashboard",
     "Outcome: Blocked",
@@ -207,7 +253,7 @@ test("a refusal by an organization's rule sends the person to its IT team; witho
     fix: "Would have passed with a sign-in from a country the organization allows", contact: { organization: "Acme" },
   };
   assert.equal((await explainCase("K7P-2QX", ownWs({ dashError: adminOnly(), mine }))).content[0].text, [
-    "Code: K7P-2QX",
+    "Case code: K7P-2QX",
     "When: 2026-12-18 09:00 UTC",
     "App: Acme Wiki",
     "Outcome: Refused",
@@ -237,13 +283,29 @@ test("a refusal by an organization's rule sends the person to its IT team; witho
   assert.equal(named[6], "Who can help: Acme's IT team, with this code.");
 });
 
+test("who can help comes from the answer's helpFrom and organization; a request's or an email's own code says it is genuine", async () => {
+  const refusal = { code: "7K2-P9Q-XMA", at: "2026-12-18T09:00:00.000Z", app: "Acme Wiki", outcome: "refused", reasons: [], fix: null };
+  const ask = (mine) => explainCase("7K2-P9Q-XMA", ownWs({ dashError: adminOnly(), mine }));
+  assert.match((await ask({ ...refusal, helpFrom: "organization", organization: "Acme" })).content[0].text, /\nWho can help: Acme's IT team, with this code\.$/);
+  assert.match((await ask({ ...refusal, helpFrom: "organization" })).content[0].text, /\nWho can help: Your organization's IT team, with this code\.$/);
+  // helpFrom wins over an older contact.
+  assert.match((await ask({ ...refusal, helpFrom: "touchque", contact: { organization: "Acme" } })).content[0].text,
+    /\nWho can help: Touchque support \(support\.touchque\.com\), with this code\.$/);
+  const request = (await explainCase("R4T-8KW", ownWs({ dashError: adminOnly(), mine: {
+    kind: "request", code: "R4T-8KW", at: "2026-12-20T11:00:00.000Z", app: "Acme Wiki", status: "PENDING", helpFrom: "organization", organization: "Acme",
+  } }))).content[0].text;
+  assert.equal(request, ["Case code: R4T-8KW", "When: 2026-12-20 11:00 UTC", "App: Acme Wiki", "Genuine: Acme sent this request to your phone.", "Status: pending"].join("\n"));
+  const email = (await explainCase("M4N-8RT", ownWs({ dashError: notInWorkspace(), mine: { kind: "email", code: "M4N-8RT", at: "2026-12-20T11:00:00.000Z" } }))).content[0].text;
+  assert.equal(email, ["Case code: M4N-8RT", "When: 2026-12-20 11:00 UTC", "Genuine: Touchque sent this email to you."].join("\n"));
+});
+
 test("an own case whose outcome is neither a refusal nor a step gives its reasons, without a claim or who can help", async () => {
   const mine = {
     code: "K7P-2QX", at: "2026-12-18T09:00:00.000Z", app: null, outcome: "expired",
     reasons: [{ code: "no_answer", text: "The phone did not answer in time" }], fix: null, contact: { touchqueSupport: true },
   };
   const t = (await explainCase("K7P-2QX", ownWs({ dashError: notInWorkspace(), mine }))).content[0].text;
-  assert.equal(t, ["Code: K7P-2QX", "When: 2026-12-18 09:00 UTC", "Outcome: Expired", "What happened: The phone did not answer in time."].join("\n"));
+  assert.equal(t, ["Case code: K7P-2QX", "When: 2026-12-18 09:00 UTC", "Outcome: Expired", "What happened: The phone did not answer in time."].join("\n"));
   assert.doesNotMatch(t, /Nothing failed|Who can help/);
 });
 
@@ -255,7 +317,7 @@ test("a code that is neither the workspace's nor the person's own: a member's ca
   assert.equal(member.asked.length, 1);
   const e = await explainCase("7K2-P9Q-XMA", ownWs({ dashError: adminOnly(), ssoError: notMine() }));
   assert.equal(e.isError, undefined);
-  assert.equal(e.content[0].text, "No error with the code 7K2-P9Q-XMA in this workspace or among your own sign-ins. Codes Touchque shows can be opened by Touchque support (support.touchque.com).");
+  assert.equal(e.content[0].text, ERROR_NOT_FOUND);
   // The SSO's other answers stay errors: too many lookups, an organization that blocks this AI tool.
   const limited = await explainCase("K7P-2QX", ownWs({ dashError: notInWorkspace(), ssoError: new WorkspaceError(429, "rate_limited", "Too many lookups; try again in a minute") }));
   assert.equal(limited.isError, true);
@@ -283,7 +345,7 @@ test("an SSO without the own-case route answers 404, so a code not in the worksp
     const ws = createWorkspace(config, { claims: { jti: "j-own", gid: "g-own", sub: "u1", org_id: "o1" }, token: "access", scopes: ["touchque:read"] });
     const r = await explainCase("k7p2qx", ws);
     assert.equal(r.isError, undefined);
-    assert.equal(r.content[0].text, "No decision or Touchque Login error page with the code K7P-2QX in this workspace or among your own sign-ins. Check the code with the person who saw it.");
+    assert.equal(r.content[0].text, CASE_NOT_FOUND);
     assert.deepEqual(seen.map((s) => s.url), ["http://sso.test/sso/mcp/touchque/exchange", "http://dash.test/v1/cases/K7P-2QX", "http://sso.test/sso/mcp/touchque/case"]);
     assert.equal(seen[2].headers["x-touchque-mcp-secret"], "s".repeat(40));
     assert.deepEqual(JSON.parse(seen[2].body), { subject_token: "access", code: "K7P-2QX" });
@@ -360,7 +422,7 @@ test("Touchque's 401 to the SSO exchange and a 5xx of the dashboard are error ev
     assert.equal(seen[0].url, "http://sso.test/sso/mcp/touchque/exchange");
     assert.equal(seen[0].headers["x-request-id"], "rq_mcp_test_1");
     assert.equal(exchange.isError, true);
-    const own = /\nReference: ([A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3})$/.exec(exchange.content[0].text);
+    const own = /\nError code: ([A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3})$/.exec(exchange.content[0].text);
     assert.ok(own, exchange.content[0].text);
     const ev = queuedOf(own[1]).event;
     assert.deepEqual([ev.error.type, ev.error.status, ev.error.code, ev.request.id, ev.service], ["WorkspaceError", 401, "invalid_token", "rq_mcp_test_1", "mcp"]);
@@ -369,16 +431,16 @@ test("Touchque's 401 to the SSO exchange and a 5xx of the dashboard are error ev
     answers.push([200, { dashboard_token: "dt", expires_in: 300, organization: { id: "o1", name: "Acme" } }]);
     answers.push([500, { error: "Internal Server Error", caseCode: "AAA-HBB-BHC" }]);
     const failed = await inRequest("rq_mcp_test_2", () => explainCase("7K2-P9Q-XMA", ws));
-    assert.equal(seen[2].url, "http://dash.test/v1/errors/7K2P9QXMA");
+    assert.equal(seen[2].url, "http://dash.test/v1/cases/7K2P9QXMA");
     assert.equal(seen[2].headers["x-request-id"], "rq_mcp_test_2");
-    assert.match(failed.content[0].text, /\nReference: AAA-HBB-BHC$/);
+    assert.match(failed.content[0].text, /\nError code: AAA-HBB-BHC$/);
     const dashEvent = errorTracker._internals.queue.map((q) => q.event).find((e) => e.request && e.request.id === "rq_mcp_test_2");
-    assert.deepEqual([dashEvent.error.status, dashEvent.data], [500, { call: "dashboard", path: "/v1/errors/7K2P9QXMA", caseCode: "AAA-HBB-BHC" }]);
+    assert.deepEqual([dashEvent.error.status, dashEvent.data], [500, { call: "dashboard", path: "/v1/cases/7K2P9QXMA", caseCode: "AAA-HBB-BHC" }]);
 
     const before = errorTracker._internals.queue.length;
     answers.push([403, { error: "forbidden", message: "Not allowed" }]);
     const refused = await inRequest("rq_mcp_test_3", () => explainCase("7K2-P9Q-XMA", ws));
-    assert.doesNotMatch(refused.content[0].text, /Reference:/);
+    assert.doesNotMatch(refused.content[0].text, /Error code:|Reference:/);
     assert.equal(errorTracker._internals.queue.length, before);
   } finally {
     globalThis.fetch = realFetch;

@@ -1,11 +1,13 @@
-// Plain answers for touchque_explain_case. An error code (7K2-P9Q-XMA) or a
-// case code (K7P-2QX) becomes a few lines: the code, the product, when, what
-// happened and what to change, in the words the dashboard's dialogs use.
-// They are made from the organisation's view (the dashboard backend's
-// GET /v1/errors/:code and GET /v1/cases/:code) or, for a code the person's
-// own screen showed, from the SSO's own-case answer (POST
-// /sso/mcp/touchque/case): never a stack, a host or the name of a service
-// inside Touchque.
+// Plain answers for touchque_explain_case. A code's shape says which of two
+// systems it belongs to. An error code (7K2-P9Q-XMA; older TQ-7K2P-9QXM and
+// OR-7K2P-9QXM) is what an error or a refusal showed: the answer says what
+// happened and what to change. A case code (K7P-2QX) came with a phone request
+// or an email: the answer says whether it is genuine and where it stands.
+// Each becomes a few lines, in the words the dashboard's dialogs use, made
+// from the organisation's view (the dashboard backend's GET /v1/cases/:code
+// and GET /v1/errors/:code) or, for a code the person's own screen showed,
+// from the SSO's own-case answer (POST /sso/mcp/touchque/case): never a stack,
+// a host or the name of a service inside Touchque.
 
 const errorTracker = require("../utils/errorTracker");
 
@@ -71,6 +73,9 @@ function when(at) {
   return t && !Number.isNaN(t.getTime()) ? `${t.toISOString().slice(0, 16).replace("T", " ")} UTC` : null;
 }
 
+/** The label a code is shown with: "Error code" for an error's or a refusal's code, "Case code" for a request's or an email's. */
+const codeLabel = (code) => (errorTracker.parseCode(String(code || "")) ? "Error code" : "Case code");
+
 /** "Label: value" lines without the empty ones; a row without a label is a sentence of its own. */
 const lines = (rows) => rows.filter(([, v]) => v).map(([k, v]) => (k ? `${k}: ${v}` : v)).join("\n");
 
@@ -116,10 +121,10 @@ function errorText(event) {
 }
 
 /** A well-formed error code neither this workspace nor the person's own sign-ins have: who can open it, never whether it exists. */
-const errorNotFound = (shown) => `No error with the code ${shown} in this workspace or among your own sign-ins. Codes Touchque shows can be opened by ${SUPPORT}.`;
+const errorNotFound = (shown) => `No error or refusal with the error code ${shown} in this workspace or among your own sign-ins. An error code names what failed: the IT team of the organization whose rules refused it opens it (dashboard → the organization → Look up a case), and ${SUPPORT} opens Touchque's own errors.`;
 
-/** A case code neither this workspace (a decision or a Touchque Login error page) nor the person's own sign-ins have. */
-const caseNotFound = (code) => `No decision or Touchque Login error page with the code ${code} in this workspace or among your own sign-ins. Check the code with the person who saw it.`;
+/** A case code neither this workspace (a phone request, a decision, a Touchque Login error page) nor the person's own sign-ins have. */
+const caseNotFound = (code) => `No phone request, email or decision with the case code ${code} in this workspace or among your own sign-ins. A case code confirms that a phone request or an email is genuine: the IT team of the organization that sent it checks it (dashboard → the organization → Look up a case), and ${SUPPORT} checks Touchque's own. Check the code with the person who saw it.`;
 
 // The product an approval decision belongs to, by its log type.
 const caseProduct = (type) => (typeof type !== "string" ? null : type.startsWith("DEVICE_RISK") ? "Device risk" : type.startsWith("AGENT_") ? "AI agents" : "2FA API");
@@ -132,8 +137,9 @@ function signInErrorText(c, code) {
   const clientId = textOf(e.clientId);
   const sent = textOf(e.redirectUri);
   const registered = Array.isArray(e.registeredRedirectUris) ? e.registeredRedirectUris.filter((u) => typeof u === "string" && u) : null;
+  const shown = textOf(c.code) || code;
   return lines([
-    ["Case code", textOf(c.code) || code],
+    [codeLabel(shown), shown],
     ["Product", "Touchque Login"],
     ["When", when(c.at)],
     ["Who", textOf(c.externalUsername)],
@@ -146,7 +152,7 @@ function signInErrorText(c, code) {
   ]);
 }
 
-/** An approval decision ("Tell IT: K7P-2QX"): the outcome, the check that decided, the reasons and what would have passed. */
+/** An approval decision: the outcome, the check that decided, the reasons and what would have passed. */
 function decisionText(c, code) {
   const outcome = textOf(c.outcome);
   const reasons = (Array.isArray(c.reasons) ? c.reasons : []).map((r) => textOf(objOf(r).text) || textOf(objOf(r).code)).filter(Boolean);
@@ -161,8 +167,9 @@ function decisionText(c, code) {
   else if (outcome === "allow" || outcome === "silent") change = "Nothing.";
   else change = NO_CHANGE;
   const requestStatus = textOf(objOf(c.request).status);
+  const shown = textOf(c.code) || code;
   return lines([
-    ["Case code", textOf(c.code) || code],
+    [codeLabel(shown), shown],
     ["Product", caseProduct(c.type)],
     ["When", when(c.at)],
     ["Who", textOf(c.externalUsername)],
@@ -174,27 +181,78 @@ function decisionText(c, code) {
   ]);
 }
 
-/** A case (GET /v1/cases/:code → { case }): a Touchque Login error page or an approval decision. */
+const PLATFORMS = { ios: "iPhone", android: "Android" };
+const statusText = (v) => (textOf(v) ? textOf(v).replace(/_/g, " ").toLowerCase() : null);
+
+/**
+ * A phone request opened by the case code the phone showed with it (case kind 'request'): this workspace sent it, so
+ * it is genuine. When, to whom, the action, where it stands, the number the phone asked for once it is over, the phone,
+ * and why the phone was asked.
+ */
+function requestText(c, code) {
+  const reasons = (Array.isArray(c.reasons) ? c.reasons : []).map((r) => textOf(objOf(r).text) || textOf(objOf(r).code)).filter(Boolean);
+  const platform = textOf(objOf(c.phone).platform);
+  return lines([
+    ["Case code", textOf(c.code) || code],
+    ["Product", "2FA API"],
+    ["When", when(c.at)],
+    ["Who", textOf(c.externalUsername)],
+    ["Action", textOf(c.action)],
+    [null, "Genuine: this workspace sent this request to the person's phone."],
+    ["Status", statusText(c.status)],
+    ["Number shown", textOf(c.numberShown)],
+    ["Phone", platform ? labelOf(PLATFORMS, platform) || platform : null],
+    ["Why the phone was asked", reasons.length ? sentence(cut(reasons.join("; "), 600)) : null],
+  ]);
+}
+
+/** A case (GET /v1/cases/:code → { case }): a phone request, a Touchque Login error page or an approval decision. */
 function caseText(c, code) {
   const k = objOf(c);
-  if (!Object.keys(k).length) return caseNotFound(code);
+  if (!Object.keys(k).length) return codeLabel(code) === "Error code" ? errorNotFound(code) : caseNotFound(code);
+  if (k.kind === "request") return requestText(k, code);
   return k.kind === "sign_in_error" ? signInErrorText(k, code) : decisionText(k, code);
 }
 
 /**
+ * Who can help with a code the person was shown: the organization's IT team ("Acme's") or Touchque support, from the
+ * answer's helpFrom ('organization' | 'touchque') and organization (its name), else from its older contact; null when
+ * the answer names neither.
+ */
+function helpOf(k) {
+  const contact = objOf(k.contact);
+  let from = k.helpFrom === "organization" || k.helpFrom === "touchque" ? k.helpFrom : null;
+  if (!from && contact.touchqueSupport === true) from = "touchque";
+  if (!from && Object.hasOwn(contact, "organization")) from = "organization";
+  if (from !== "organization") return { from, org: null };
+  return { from, org: `${nameOf(k.organization) || nameOf(contact.organization) || "Your organization"}'s` };
+}
+
+/**
  * A code the person's own screen showed (POST /sso/mcp/touchque/case → { case }), with no more than that screen could
- * show: when, the app, the outcome, plain reasons, what would have let it through and who can help. A refusal names who
- * can help: Touchque support for a decision of Touchque's own, the organization's IT team for its rules. A step such as
- * a phone approval, or a success, says nothing failed; any other outcome gives its reasons and makes no claim.
+ * show. A request's or an email's case code says it is genuine and who sent it. A refusal's code says when, the app,
+ * the outcome, plain reasons, what would have let it through and who can help: Touchque support for a decision of
+ * Touchque's own, the organization's IT team for its rules. A step such as a phone approval, or a success, says nothing
+ * failed; any other outcome gives its reasons and makes no claim.
  */
 function ownCaseText(c, code) {
   const k = objOf(c);
+  const shown = textOf(k.code) || code;
+  const { from, org } = helpOf(k);
+  const sender = org ? org.replace(/'s$/, "") : "Touchque";
+  if (k.kind === "request" || k.kind === "email") {
+    return lines([
+      [codeLabel(shown), shown],
+      ["When", when(k.at)],
+      ["App", nameOf(k.app)],
+      [null, k.kind === "email" ? `Genuine: ${sender} sent this email to you.` : `Genuine: ${sender} sent this request to your phone.`],
+      ["Status", statusText(k.status)],
+    ]);
+  }
   const outcome = textOf(k.outcome);
   const reasons = (Array.isArray(k.reasons) ? k.reasons : []).map((r) => oneLine(objOf(r).text) || oneLine(objOf(r).code)).filter(Boolean);
   const why = reasons.length ? sentence(cut(reasons.join("; "), 1200)) : null;
   const fix = oneLine(k.fix);
-  const contact = objOf(k.contact);
-  const org = Object.hasOwn(contact, "organization") ? `${nameOf(contact.organization) || "Your organization"}'s` : null;
   let happened = why;
   let change = null;
   let help = null;
@@ -204,10 +262,10 @@ function ownCaseText(c, code) {
   } else if (REFUSED_OUTCOMES.has(outcome)) {
     happened = why || (org ? `${org} sign-in rules did not allow it.` : "No reason was recorded.");
     change = fix ? sentence(fix) : NO_CHANGE;
-    help = contact.touchqueSupport === true ? `${SUPPORT}, with this code.` : org ? `${org} IT team, with this code.` : null;
+    help = from === "touchque" ? `${SUPPORT}, with this code.` : org ? `${org} IT team, with this code.` : null;
   }
   return lines([
-    ["Code", textOf(k.code) || code],
+    [codeLabel(shown), shown],
     ["When", when(k.at)],
     ["App", nameOf(k.app)],
     ["Outcome", outcome ? labelOf(OUTCOMES, outcome) || humanize(outcome) : null],

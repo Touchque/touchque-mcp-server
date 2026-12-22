@@ -134,11 +134,17 @@ function agentFromEnv(env = process.env) {
 }
 
 const ENDED = new Set(["rejected", "blocked", "revoked", "expired", "stale", "redeemed"]);
-// The ended states where the request was refused: the person or the second approver said no (rejected), Touchque's
-// checks stopped it (blocked), or the person took the approval back on the phone (revoked). Only these name the case
-// code, in the text and in the JSON. A pending, awaiting, provisional or approved request, one that ran out unanswered
-// (expired) or was approved too long ago to use (stale), and a used approval token were not refused: they name none.
-const FAILED = new Set(["rejected", "blocked", "revoked"]);
+// The one ended state where Touchque refused the request: its checks or the workspace's rules stopped it (blocked).
+// Only it names a code, in the text and in the JSON, and only an error code (7K2-P9Q-XMA; older TQ-7K2P-9QXM and
+// OR-7K2P-9QXM): what failed, for the workspace's team to open. The person's own answers name none: they or the second
+// approver said no (rejected), or they took the approval back on the phone (revoked). Neither does a pending,
+// awaiting, provisional or approved request, one that ran out unanswered (expired) or was approved too long ago to use
+// (stale), or a used approval token. The short caseCode of those answers (K7P-2QX) is the caller's reference for its
+// logs and never shown to a person.
+const REFUSED = new Set(["blocked"]);
+const ERROR_CODE = /^(?:[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}|(?:TQ|OR)-?[A-HJ-NP-Z2-9]{4}-?[A-HJ-NP-Z2-9]{4})$/;
+/** The error code a value is, as Touchque shows it, or null (a case code, a word, anything else). */
+const errorCodeOf = (v) => (typeof v === "string" && ERROR_CODE.test(v) ? v : null);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Polls an approval for up to waitSeconds (0: once). */
@@ -160,14 +166,14 @@ function describeApproval(s) {
   if (s.status === "pending") lines.push("Not answered yet: call touchque_get_approval again (waitSeconds up to 60).");
   if (s.status === "approved" && s.approvalToken) lines.push("Approved. Pass approvalToken to the service that executes the action: it is used once, for exactly what was approved.");
   if (ENDED.has(s.status)) lines.push(`Ended (${s.status}${s.reason ? `: ${s.reason}` : ""}). Do not retry the same request without the person asking for it.`);
-  if (s.caseCode && FAILED.has(s.status)) lines.push(`Case code: ${s.caseCode}.`);
+  if (REFUSED.has(s.status) && errorCodeOf(s.caseCode)) lines.push(`Error code: ${s.caseCode}.`);
   return lines.join("\n");
 }
 
-/** An approval or mandate answer as the tools show it under their text: its caseCode only when it was refused (FAILED). */
+/** An approval or mandate answer as the tools show it under their text: its caseCode only when Touchque refused it with an error code. */
 function shownAnswer(s) {
-  if (!s || typeof s !== "object" || FAILED.has(s.status)) return s;
+  if (!s || typeof s !== "object" || (REFUSED.has(s.status) && errorCodeOf(s.caseCode))) return s;
   return Object.fromEntries(Object.entries(s).filter(([k]) => k !== "caseCode"));
 }
 
-module.exports = { Agent, AgentError, agentFromEnv, approvalAfter, describeApproval, shownAnswer, keyFrom, thumbprint };
+module.exports = { Agent, AgentError, agentFromEnv, approvalAfter, describeApproval, shownAnswer, errorCodeOf, keyFrom, thumbprint };

@@ -122,7 +122,7 @@ test("answers carry the request id, a valid incoming one kept", async () => {
 
 const explainCase = async (code, ws) => (await callTool("touchque_explain_case", { code }, ws, {}, cfg));
 const ERROR_NOT_FOUND = "No error or refusal with the error code 7K2-P9Q-XMA in this workspace or among your own sign-ins. An error code names what failed: the IT team of the organization whose rules refused it opens it (dashboard → the organization → Look up a case), and Touchque support (support.touchque.com) opens Touchque's own errors.";
-const CASE_NOT_FOUND = "No phone request, email or decision with the case code K7P-2QX in this workspace or among your own sign-ins. A case code confirms that a phone request or an email is genuine: the IT team of the organization that sent it checks it (dashboard → the organization → Look up a case), and Touchque support (support.touchque.com) checks Touchque's own. Check the code with the person who saw it.";
+const CASE_NOT_FOUND = "The case code K7P-2QX is not one of this workspace's phone requests or of your own sign-ins. That does not say whether the phone request or the email it came with is genuine: the IT team of the organization that sent it confirms it with this code (dashboard → the organization → Look up a case), and Touchque support (support.touchque.com) confirms Touchque's own. Until then, do not approve the request or open the email's links. Check the code with the person who saw it.";
 
 test("an error code is answered in plain words: the code, the product, when, what happened and what to change", async () => {
   const ws = recordingWs({ event: {

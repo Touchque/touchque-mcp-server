@@ -123,8 +123,12 @@ function errorText(event) {
 /** A well-formed error code neither this workspace nor the person's own sign-ins have: who can open it, never whether it exists. */
 const errorNotFound = (shown) => `No error or refusal with the error code ${shown} in this workspace or among your own sign-ins. An error code names what failed: the IT team of the organization whose rules refused it opens it (dashboard → the organization → Look up a case), and ${SUPPORT} opens Touchque's own errors.`;
 
-/** A case code neither this workspace (a phone request, a decision, a Touchque Login error page) nor the person's own sign-ins have. */
-const caseNotFound = (code) => `No phone request, email or decision with the case code ${code} in this workspace or among your own sign-ins. A case code confirms that a phone request or an email is genuine: the IT team of the organization that sent it checks it (dashboard → the organization → Look up a case), and ${SUPPORT} checks Touchque's own. Check the code with the person who saw it.`;
+/**
+ * A case code neither this workspace (a phone request, a decision, a Touchque Login error page) nor the person's own
+ * sign-ins have. No email's code and no other organization's request opens here, so it says who confirms those, never
+ * that the one in hand is genuine or fake.
+ */
+const caseNotFound = (code) => `The case code ${code} is not one of this workspace's phone requests or of your own sign-ins. That does not say whether the phone request or the email it came with is genuine: the IT team of the organization that sent it confirms it with this code (dashboard → the organization → Look up a case), and ${SUPPORT} confirms Touchque's own. Until then, do not approve the request or open the email's links. Check the code with the person who saw it.`;
 
 // The product an approval decision belongs to, by its log type.
 const caseProduct = (type) => (typeof type !== "string" ? null : type.startsWith("DEVICE_RISK") ? "Device risk" : type.startsWith("AGENT_") ? "AI agents" : "2FA API");

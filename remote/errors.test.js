@@ -72,7 +72,7 @@ test("a phone request's case code says the request is genuine, when, to whom, wh
     "When: 2026-12-20 11:00 UTC",
     "Who: ada@example.com",
     "Action: WITHDRAW",
-    "Genuine: this workspace sent this request to the person's phone. Someone else may have started it: it is to be approved only by the person who started it.",
+    "Genuine: this workspace sent this request to the person's phone. Someone else may have started it: a sign-in or an action the person did not start is to be rejected.",
     "Status: confirmed",
     "Number shown: 47",
     "Phone: iPhone",
@@ -300,7 +300,7 @@ test("who can help comes from the answer's helpFrom and organization; a request'
   const request = (await explainCase("R4T-8KW", ownWs({ dashError: adminOnly(), mine: {
     kind: "request", code: "R4T-8KW", at: "2026-12-20T11:00:00.000Z", app: "Acme Wiki", status: "PENDING", helpFrom: "organization", organization: "Acme",
   } }))).content[0].text;
-  assert.equal(request, ["Case code: R4T-8KW", "When: 2026-12-20 11:00 UTC", "App: Acme Wiki", "Genuine: Acme sent this request to your phone. Someone else may have started it: it is to be approved only by the person who started it.", "Status: pending"].join("\n"));
+  assert.equal(request, ["Case code: R4T-8KW", "When: 2026-12-20 11:00 UTC", "App: Acme Wiki", "Genuine: Acme sent this request to your phone. Someone else may have started it: a sign-in or an action you did not start is to be rejected.", "Status: pending"].join("\n"));
   const email = (await explainCase("M4N-8RT", ownWs({ dashError: notInWorkspace(), mine: { kind: "email", code: "M4N-8RT", at: "2026-12-20T11:00:00.000Z" } }))).content[0].text;
   assert.equal(email, ["Case code: M4N-8RT", "When: 2026-12-20 11:00 UTC", "Genuine: Touchque sent this email to you."].join("\n"));
   // An organization's email names it ({ name }, sent for it), and a code of an email sent to someone else is not confirmed.

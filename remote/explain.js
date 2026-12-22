@@ -187,6 +187,8 @@ function decisionText(c, code) {
 
 const PLATFORMS = { ios: "iPhone", android: "Android" };
 const statusText = (v) => (textOf(v) ? textOf(v).replace(/_/g, " ").toLowerCase() : null);
+// Who said no to a rejected request (rejectedBy): the person's own no, or a refusal after they answered.
+const REJECTED_BY = { user: "on the phone", risk_engine: "by the risk check", server: "by Touchque" };
 
 /**
  * A phone request opened by the case code the phone showed with it (case kind 'request'): this workspace sent it, so
@@ -196,6 +198,8 @@ const statusText = (v) => (textOf(v) ? textOf(v).replace(/_/g, " ").toLowerCase(
 function requestText(c, code) {
   const reasons = (Array.isArray(c.reasons) ? c.reasons : []).map((r) => textOf(objOf(r).text) || textOf(objOf(r).code)).filter(Boolean);
   const platform = textOf(objOf(c.phone).platform);
+  const status = statusText(c.status);
+  const by = status === "rejected" ? labelOf(REJECTED_BY, c.rejectedBy) : null;
   return lines([
     ["Case code", textOf(c.code) || code],
     ["Product", "2FA API"],
@@ -203,7 +207,7 @@ function requestText(c, code) {
     ["Who", textOf(c.externalUsername)],
     ["Action", textOf(c.action)],
     [null, "Genuine: this workspace sent this request to the person's phone."],
-    ["Status", statusText(c.status)],
+    ["Status", by ? `${status} ${by}` : status],
     ["Number shown", textOf(c.numberShown)],
     ["Phone", platform ? labelOf(PLATFORMS, platform) || platform : null],
     ["Why the phone was asked", reasons.length ? sentence(cut(reasons.join("; "), 600)) : null],

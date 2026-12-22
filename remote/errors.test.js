@@ -78,6 +78,12 @@ test("a phone request's case code says the request is genuine, when, to whom, wh
     "Phone: iPhone",
     "Why the phone was asked: A device seen for the first time.",
   ].join("\n"));
+  // A rejected one names who said no; an answer that does not say claims nothing.
+  const statusLine = async (over) => (await explainCase("r4t8kw", recordingWs({ case: { kind: "request", code: "R4T-8KW", status: "REJECTED", ...over } }))).content[0].text.split("\n").at(-1);
+  assert.equal(await statusLine({ rejectedBy: "user" }), "Status: rejected on the phone");
+  assert.equal(await statusLine({ rejectedBy: "risk_engine" }), "Status: rejected by the risk check");
+  assert.equal(await statusLine({ rejectedBy: "server" }), "Status: rejected by Touchque");
+  assert.equal(await statusLine({}), "Status: rejected");
 });
 
 test("a failure of the server itself names its code, an event of the MCP product; Touchque's 5xx names Touchque's", async () => {

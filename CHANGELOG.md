@@ -4,20 +4,25 @@
 
 ## 4.8.7
 
-- Two kinds of code, told apart by their shape. An error code (7K2-P9Q-XMA; older TQ- and OR- codes still work) is
-  what an error or a refusal showed: touchque_explain_case first opens it as the workspace's refusal
-  (GET /v1/cases/:code), then as an error event, then among the person's own sign-ins. A case code (K7P-2QX) came
-  with a phone request or an email: a phone request of the workspace says it is genuine, when, to whom, the action,
-  where it stands and the phone; older decision codes keep opening. Each answer labels its code "Error code" or
-  "Case code"; the person's own codes name who can help from the answer's helpFrom and organization. An email's
-  code sent to someone else is not confirmed: the one in hand is to be treated as suspicious. The tool
-  description, the guide line and the not-found texts say what each kind is and who opens it.
-- The agent tools name a code only when Touchque refused the request (blocked), and only its error code, in the
-  text and in the JSON under it; the person's own no (rejected) or take-back (revoked) names none, nor does
-  touchque_get_mandate. A refused call (a rule, a limit, interactive_required) names its error code; the short
-  caseCode of a pending or approved answer is the caller's reference and never shown.
-- A tool error names the other side's error code as "Error code", never a case code; the integration guidance
-  says refusals show their error code and the short caseCode stays in the caller's logs.
+- Two kinds of code, told apart by their shape. A case code (K7P-2QX) is in Touchque's emails, on phone requests
+  and on something that was stopped (a blocked sign-in, a refused request). An error code (7K2-P9Q-XMA; older TQ-
+  and OR- codes still work) is on something that broke. touchque_explain_case, the guide line and the not-found
+  texts say which is which and who opens it, and each answer labels its code "Case code" or "Error code".
+- A case code of a phone request says it is genuine, when, to whom, the action, where it stands and the phone. One
+  of something that was stopped says what was stopped, the check that decided and why, and that it does not confirm
+  that a phone request or an email is genuine; so does the case code of a Touchque Login page. A request Touchque
+  refused at the tap says so, with the reason, and that nothing was approved. An email's code sent to someone else
+  is not confirmed: the one in hand is to be treated as suspicious.
+- An error code is looked up in the workspace's log first (GET /v1/cases/:code: a Touchque Login error page, an
+  older refusal that showed one), then as an error event, then among the person's own sign-ins. The person's own
+  codes name who can help from the answer's helpFrom and organization.
+- The agent tools name a code only when Touchque refused the request (blocked), in the text and in the JSON under
+  it; the person's own no (rejected) or take-back (revoked) names none, nor does touchque_get_mandate. A refused
+  call (a rule, a limit, interactive_required) names its case code, one that failed its error code. The caseCode of
+  a pending or approved answer is the caller's reference and never shown.
+- A tool error names the other side's code with its label, by its shape; the integration guidance says a refusal
+  shows its case code, something that broke an error code, and the caseCode of any other answer stays in the
+  caller's logs.
 
 ## 4.8.6
 

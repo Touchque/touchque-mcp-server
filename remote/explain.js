@@ -135,7 +135,12 @@ const caseNotFound = (code) => `The case code ${code} is not in this workspace o
 // The product an approval decision belongs to, by its log type.
 const caseProduct = (type) => (typeof type !== "string" ? null : type.startsWith("DEVICE_RISK") ? "Device risk" : type.startsWith("AGENT_") ? "AI agents" : "2FA API");
 
-/** A Touchque Login error page (case kind 'sign_in_error'): what the person saw, why, what to change, the app. */
+// A case code is also in the hands of whoever was stopped, so only a phone request's or an email's confirms a message.
+const NO_PROOF = "It does not confirm that a phone request or an email is genuine.";
+const STOPPED = `This is the code of something that was stopped. ${NO_PROOF}`;
+const SIGN_IN_PAGE = `This is the code of a sign-in page. ${NO_PROOF}`;
+
+/** A Touchque Login page that stopped the person or failed (case kind 'sign_in_error'): what they saw, why, what to change, the app. */
 function signInErrorText(c, code) {
   const e = objOf(c.error);
   const app = objOf(e.app);
@@ -149,6 +154,7 @@ function signInErrorText(c, code) {
     ["Product", "Touchque Login"],
     ["When", when(c.at)],
     ["Who", textOf(c.externalUsername)],
+    [null, codeLabel(shown) === "Case code" ? SIGN_IN_PAGE : null],
     ["What the person saw", textOf(e.shown)],
     ["What happened", cause || NO_CAUSE],
     ["What to change", fixOf(cause, textOf(e.fix))],
@@ -158,8 +164,7 @@ function signInErrorText(c, code) {
   ]);
 }
 
-// Something that was stopped: its case code is also in the hands of whoever was refused, so it confirms no message.
-const STOPPED = "This is the code of something that was stopped. It does not confirm that a phone request or an email is genuine.";
+/** Whether a decision opened by its case code stopped something: a refusal, or (older rows) one refused as the risk check did not answer. */
 const wasStopped = (outcome, shown) => codeLabel(shown) === "Case code" && (outcome === "unavailable" || REFUSED_OUTCOMES.has(outcome));
 
 /**
@@ -269,9 +274,9 @@ function helpOf(k) {
 /**
  * A code the person's own screen showed (POST /sso/mcp/touchque/case → { case }), with no more than that screen could
  * show. A request's or an email's case code says it is genuine and who sent it. A refusal's says when, the app, the
- * outcome, that it confirms no message, plain reasons, what would have let it through and who can help: Touchque support for a decision of
- * Touchque's own, the organization's IT team for its rules. A step such as a phone approval, or a success, says nothing
- * failed; any other outcome gives its reasons and makes no claim.
+ * outcome, that its case code confirms no message, plain reasons, what would have let it through and who can help:
+ * Touchque support for a decision of Touchque's own, the organization's IT team for its rules. A step such as a phone
+ * approval, or a success, says nothing failed; any other outcome gives its reasons and makes no claim.
  */
 function ownCaseText(c, code) {
   const k = objOf(c);

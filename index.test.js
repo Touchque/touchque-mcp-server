@@ -917,10 +917,10 @@ test("with the agent's identity, the agent tools ask the phone and hand back the
       // A refused call names its case code, one that broke its error code.
       const refused = await client.callTool({ name: "touchque_request_approval", arguments: { user: "jane@example.com", type: "SEND_MONEY", authorizationDetails: [] } });
       assert.equal(refused.isError, true);
-      assert.match(refused.content[0].text, /type_not_allowed.* Case code: K7Q-2ZP\.$/);
+      assert.match(refused.content[0].text, /^Touchque refused it \(type_not_allowed\): .* Case code: K7Q-2ZP\.$/);
       const failed = await client.callTool({ name: "touchque_request_approval", arguments: { user: "jane@example.com", type: "BROKEN", authorizationDetails: [] } });
       assert.equal(failed.isError, true);
-      assert.match(failed.content[0].text, /server_error.* Error code: 7K2-P9Q-XMA\.$/);
+      assert.match(failed.content[0].text, /^Touchque could not do it \(server_error\): .* Error code: 7K2-P9Q-XMA\.$/);
     });
   } finally {
     api.server.close();

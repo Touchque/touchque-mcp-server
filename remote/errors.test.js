@@ -505,6 +505,7 @@ test("a Touchque Login error page's code says what the person saw, why, what to 
     "Case code: M4N-8RT",
     "Product: Touchque Login",
     "When: 2026-12-10 10:00 UTC",
+    "This is the code of a sign-in page. It does not confirm that a phone request or an email is genuine.",
     "What the person saw: This app's sign-in is not set up correctly.",
     "What happened: The app asked to come back to an address it has not registered.",
     "What to change: Add the address to the app's redirect URIs.",
@@ -512,6 +513,9 @@ test("a Touchque Login error page's code says what the person saw, why, what to 
     "Redirect URI sent: https://shop.example.com/cb",
     "Registered redirect URIs: https://shop.example.com/callback",
   ].join("\n"));
+  // A page that broke showed an error code, which nobody takes for a request's.
+  const broke = (await explainCase("M4N-8RT-W2Z", recordingWs({ case: { kind: "sign_in_error", code: "M4N-8RT-W2Z", error: { cause: "Something failed." } } }))).content[0].text;
+  assert.equal(broke, ["Error code: M4N-8RT-W2Z", "Product: Touchque Login", "What happened: Something failed.", "What to change: Nothing."].join("\n"));
 });
 
 test("Touchque's 401 to the SSO exchange and a 5xx of the dashboard are error events with a code; the calls carry the request id; other refusals are no events", async () => {

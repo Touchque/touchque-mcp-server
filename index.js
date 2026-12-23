@@ -1280,7 +1280,8 @@ async function callTool(request) {
         return { content: [{ type: "text", text: await callAgentTool(name, args || {}) }] };
       } catch (err) {
         // A refusal (a rule, a limit, interactive_required) names its case code, a failure its error code.
-        return { isError: true, content: [{ type: "text", text: `Touchque refused it (${err.code || err.status || "error"}): ${err.message}${codeText(err.caseCode) ? ` ${codeText(err.caseCode)}.` : ""}` }] };
+        const lead = err.status >= 400 && err.status < 500 ? "Touchque refused it" : "Touchque could not do it";
+        return { isError: true, content: [{ type: "text", text: `${lead} (${err.code || err.status || "error"}): ${err.message}${codeText(err.caseCode) ? ` ${codeText(err.caseCode)}.` : ""}` }] };
       }
     }
 

@@ -372,6 +372,13 @@ test("who can help comes from the answer's helpFrom and organization; a request'
     kind: "request", code: "R4T-8KW", at: "2026-12-20T11:00:00.000Z", app: "Acme Wiki", status: "PENDING", helpFrom: "organization", organization: "Acme",
   } }))).content[0].text;
   assert.equal(request, ["Case code: R4T-8KW", "When: 2026-12-20 11:00 UTC", "App: Acme Wiki", "Genuine: Acme sent this request to your phone. Someone else may have started it: a sign-in or an action you did not start is to be rejected.", "Status: pending"].join("\n"));
+  // One that Touchque refused after it went to the phone was stopped: not genuine to act on.
+  for (const over of [{ outcome: "deny" }, { rejectedBy: "server" }, { rejectedBy: "risk_engine" }]) {
+    const refused = (await explainCase("R4T-8KW", ownWs({ dashError: adminOnly(), mine: {
+      kind: "request", code: "R4T-8KW", status: "REJECTED", helpFrom: "organization", organization: "Acme", ...over,
+    } }))).content[0].text;
+    assert.equal(refused, ["Case code: R4T-8KW", "Stopped: Acme sent this request to your phone, and it was refused after that. Nothing was approved.", "Status: rejected"].join("\n"));
+  }
   const email = (await explainCase("M4N-8RT", ownWs({ dashError: notInWorkspace(), mine: { kind: "email", code: "M4N-8RT", at: "2026-12-20T11:00:00.000Z" } }))).content[0].text;
   assert.equal(email, ["Case code: M4N-8RT", "When: 2026-12-20 11:00 UTC", "Genuine: Touchque sent this email to you."].join("\n"));
   // An organization's email names it ({ name }, sent for it), and a code of an email sent to someone else is not confirmed.

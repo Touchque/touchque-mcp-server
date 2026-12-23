@@ -214,6 +214,8 @@ const notProofWho = (who) => `Someone else may have started it: a sign-in or an 
 const statusText = (v) => (textOf(v) ? textOf(v).replace(/_/g, " ").toLowerCase() : null);
 // Who said no to a rejected request (rejectedBy): the person's own no, or a refusal after they answered.
 const REJECTED_BY = { user: "on the phone", risk_engine: "by the risk check", server: "by Touchque" };
+/** Whether Touchque or the risk check refused a request after it went to the phone: stopped, so never "genuine". */
+const refusedLater = (c) => c.outcome === "deny" || c.rejectedBy === "risk_engine" || c.rejectedBy === "server";
 
 /**
  * A phone request opened by the case code the phone showed with it (case kind 'request'): this workspace sent it. When,
@@ -227,14 +229,13 @@ function requestText(c, code) {
   const status = statusText(c.status);
   const by = status === "rejected" ? labelOf(REJECTED_BY, c.rejectedBy) : null;
   const refused = c.outcome === "deny";
-  const stopped = refused || (by && c.rejectedBy !== "user");
   return lines([
     ["Case code", textOf(c.code) || code],
     ["Product", "2FA API"],
     ["When", when(c.at)],
     ["Who", textOf(c.externalUsername)],
     ["Action", textOf(c.action)],
-    [null, stopped
+    [null, refusedLater(c)
       ? "Stopped: this workspace sent this request to the person's phone, and it was refused after that. Nothing was approved."
       : `Genuine: this workspace sent this request to the person's phone. ${notProofWho("the person")}`],
     ["Status", by ? `${status} ${by}` : status],
@@ -273,10 +274,11 @@ function helpOf(k) {
 
 /**
  * A code the person's own screen showed (POST /sso/mcp/touchque/case → { case }), with no more than that screen could
- * show. A request's or an email's case code says it is genuine and who sent it. A refusal's says when, the app, the
- * outcome, that its case code confirms no message, plain reasons, what would have let it through and who can help:
- * Touchque support for a decision of Touchque's own, the organization's IT team for its rules. A step such as a phone
- * approval, or a success, says nothing failed; any other outcome gives its reasons and makes no claim.
+ * show. A request's or an email's case code says it is genuine and who sent it, or that the request was refused after
+ * it was sent. A refusal's says when, the app, the outcome, that its case code confirms no message, plain reasons, what
+ * would have let it through and who can help: Touchque support for a decision of Touchque's own, the organization's IT
+ * team for its rules. A step such as a phone approval, or a success, says nothing failed; any other outcome gives its
+ * reasons and makes no claim.
  */
 function ownCaseText(c, code) {
   const k = objOf(c);
@@ -296,7 +298,9 @@ function ownCaseText(c, code) {
       [codeLabel(shown), shown],
       ["When", when(k.at)],
       ["App", nameOf(k.app)],
-      [null, k.kind === "email" ? `Genuine: ${sender} sent this email to you.` : `Genuine: ${sender} sent this request to your phone. ${notProofWho("you")}`],
+      [null, k.kind === "email" ? `Genuine: ${sender} sent this email to you.`
+        : refusedLater(k) ? `Stopped: ${sender} sent this request to your phone, and it was refused after that. Nothing was approved.`
+          : `Genuine: ${sender} sent this request to your phone. ${notProofWho("you")}`],
       ["Status", statusText(k.status)],
     ]);
   }

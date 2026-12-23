@@ -1167,12 +1167,14 @@ function capture(err, req, extra = {}) {
 }
 
 /**
- * A code Touchque shows a person for a situation it handled without an error
- * of its own (a sign-in request that cannot be used, a refusal no customer
- * organisation can look up): kept as a 'reference' event, Touchque's own
- * unless it names an organisation, so support finds it on the Errors page. Always a new code; the request keeps
- * any error code it has for its 5xx answer. The request goes without its body
- * (sign-in bodies hold addresses and secrets): what happened is in `data`.
+ * An error code Touchque shows a person where something did not work without an
+ * error of its own being thrown (a sign-in request that cannot be used, a
+ * decision whose record could not be written): kept as a 'reference' event,
+ * Touchque's own unless it names an organisation, so support finds it on the
+ * Errors page. A decision itself is no error: its record has a case code.
+ * Always a new code; the request keeps any error code it has for its 5xx
+ * answer. The request goes without its body (sign-in bodies hold addresses and
+ * secrets): what happened is in `data`.
  * Returns the shown code (7K2-P9Q-XMA). Never throws.
  * what: { type, message, errorCode, status, data, actor, owner, product }
  */

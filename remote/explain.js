@@ -1,8 +1,10 @@
 // Plain answers for touchque_explain_case. A code's shape says which of two
-// systems it belongs to. An error code (7K2-P9Q-XMA; older TQ-7K2P-9QXM and
-// OR-7K2P-9QXM) is what an error or a refusal showed: the answer says what
-// happened and what to change. A case code (K7P-2QX) came with a phone request
-// or an email: the answer says whether it is genuine and where it stands.
+// systems it belongs to. A case code (K7P-2QX) is in an email, on a phone
+// request or on something that was stopped (a rule, the risk check, a limit):
+// the answer says which, so whether the request or the email is genuine and
+// where it stands, or what was stopped, why and what to change. An error code
+// (7K2-P9Q-XMA; older TQ-7K2P-9QXM and OR-7K2P-9QXM) is on something that
+// broke, and on some older refusals: what happened and what to change.
 // Each becomes a few lines, in the words the dashboard's dialogs use, made
 // from the organisation's view (the dashboard backend's GET /v1/cases/:code
 // and GET /v1/errors/:code) or, for a code the person's own screen showed,
@@ -73,7 +75,7 @@ function when(at) {
   return t && !Number.isNaN(t.getTime()) ? `${t.toISOString().slice(0, 16).replace("T", " ")} UTC` : null;
 }
 
-/** The label a code is shown with: "Error code" for an error's or a refusal's code, "Case code" for a request's or an email's. */
+/** The label a code is shown with, by its shape: "Error code" (7K2-P9Q-XMA) or "Case code" (K7P-2QX). */
 const codeLabel = (code) => (errorTracker.parseCode(String(code || "")) ? "Error code" : "Case code");
 
 /** "Label: value" lines without the empty ones; a row without a label is a sentence of its own. */
@@ -121,14 +123,14 @@ function errorText(event) {
 }
 
 /** A well-formed error code neither this workspace nor the person's own sign-ins have: who can open it, never whether it exists. */
-const errorNotFound = (shown) => `No error or refusal with the error code ${shown} in this workspace or among your own sign-ins. An error code names what failed: the IT team of the organization whose rules refused it opens it (dashboard → the organization → Look up a case), and ${SUPPORT} opens Touchque's own errors.`;
+const errorNotFound = (shown) => `No error with the code ${shown} in this workspace or among your own sign-ins. Codes Touchque shows can be opened by ${SUPPORT}.`;
 
 /**
- * A case code neither this workspace (a phone request, a decision, a Touchque Login error page) nor the person's own
- * sign-ins have. No email's code and no other organization's request opens here, so it says who confirms those, never
- * that the one in hand is genuine or fake.
+ * A case code neither this workspace (a phone request, a decision, a Touchque Login page) nor the person's own
+ * sign-ins have. No email's code and no other organization's request or refusal opens here, so it says who opens
+ * those, never that the one in hand is genuine or fake.
  */
-const caseNotFound = (code) => `The case code ${code} is not one of this workspace's phone requests or of your own sign-ins. That does not say whether the phone request or the email it came with is genuine: the IT team of the organization that sent it confirms it with this code (dashboard → the organization → Look up a case), and ${SUPPORT} confirms Touchque's own. Until then, do not approve the request or open the email's links. Check the code with the person who saw it.`;
+const caseNotFound = (code) => `The case code ${code} is not in this workspace or among your own sign-ins. If it came with a phone request or an email, that does not say whether it is genuine: the IT team of the organization that sent it confirms it with this code (dashboard → the organization → Look up a case), and ${SUPPORT} confirms Touchque's own. Until then, do not approve the request or open the email's links. If it was shown when something was stopped, the same team can say why. Check the code with the person who saw it.`;
 
 // The product an approval decision belongs to, by its log type.
 const caseProduct = (type) => (typeof type !== "string" ? null : type.startsWith("DEVICE_RISK") ? "Device risk" : type.startsWith("AGENT_") ? "AI agents" : "2FA API");
@@ -156,14 +158,27 @@ function signInErrorText(c, code) {
   ]);
 }
 
+// Something that was stopped: its case code is also in the hands of whoever was refused, so it confirms no message.
+const STOPPED = "This is the code of something that was stopped. It does not confirm that a phone request or an email is genuine.";
+const wasStopped = (outcome, shown) => codeLabel(shown) === "Case code" && (outcome === "unavailable" || REFUSED_OUTCOMES.has(outcome));
+
 /**
- * Whether a decision was opened by the case code the caller of /login/request got, for a request whose phone showed a
- * code of its own (the request's events name it). Whoever started the request holds this one, so it confirms nothing to
- * the person on the phone.
+ * Whether a decision was opened by the case code the caller of /login/request got, for a request that went on and
+ * whose phone showed a code of its own (the request's events name it). Whoever started the request holds this one, so
+ * it confirms nothing to the person on the phone.
  */
-const heldByCaller = (c, shown) => Boolean(textOf(c.requestId) && codeLabel(shown) === "Case code"
+const heldByCaller = (c, shown) => Boolean(textOf(c.requestId) && codeLabel(shown) === "Case code" && !wasStopped(c.outcome, shown)
   && Array.isArray(c.timeline) && c.timeline.some((t) => objOf(t).type === "LOGIN_REQUEST_PHONE_CODE"));
 const NOT_PHONES_CODE = "Your server got this code with the request; the person's phone shows a different one. It does not confirm that a request is genuine: ask the person for the code on their phone.";
+
+/** What would have changed a decision, from its counterfactual. */
+function changeOf(c, outcome) {
+  const cf = objOf(c.counterfactual);
+  const changes = (Array.isArray(cf.changes) ? cf.changes : []).map((x) => textOf(objOf(x).text)).filter(Boolean);
+  if (cf.wouldPass && changes.length) return `${labelOf(PASS_LEAD, outcome) || "Would have passed"} with ${changes.join(" and ")}.`;
+  if (textOf(cf.text)) return sentence(textOf(cf.text));
+  return outcome === "allow" || outcome === "silent" ? "Nothing." : NO_CHANGE;
+}
 
 /** An approval decision: the outcome, the check that decided, the reasons and what would have passed. */
 function decisionText(c, code) {
@@ -172,13 +187,6 @@ function decisionText(c, code) {
   const happened = reasons.length
     ? sentence(cut(reasons.join("; "), 1200))
     : outcome === "allow" ? "Nothing to explain: the request went to the phone as a plain approval." : "No reason was recorded.";
-  const cf = objOf(c.counterfactual);
-  const changes = (Array.isArray(cf.changes) ? cf.changes : []).map((x) => textOf(objOf(x).text)).filter(Boolean);
-  let change;
-  if (cf.wouldPass && changes.length) change = `${labelOf(PASS_LEAD, outcome) || "Would have passed"} with ${changes.join(" and ")}.`;
-  else if (textOf(cf.text)) change = sentence(textOf(cf.text));
-  else if (outcome === "allow" || outcome === "silent") change = "Nothing.";
-  else change = NO_CHANGE;
   const requestStatus = textOf(objOf(c.request).status);
   const shown = textOf(c.code) || code;
   return lines([
@@ -188,9 +196,9 @@ function decisionText(c, code) {
     ["Who", textOf(c.externalUsername)],
     ["Outcome", outcome ? labelOf(OUTCOMES, outcome) || humanize(outcome) : null],
     ["Decided by", textOf(c.decidedBy) ? labelOf(CHECKS, c.decidedBy) || humanize(c.decidedBy) : null],
-    [null, heldByCaller(c, shown) ? NOT_PHONES_CODE : null],
+    [null, wasStopped(outcome, shown) ? STOPPED : heldByCaller(c, shown) ? NOT_PHONES_CODE : null],
     ["What happened", happened],
-    ["What to change", change],
+    ["What to change", changeOf(c, outcome)],
     ["Approval request", requestStatus ? requestStatus.replace(/_/g, " ").toLowerCase() : null],
   ]);
 }
@@ -203,30 +211,36 @@ const statusText = (v) => (textOf(v) ? textOf(v).replace(/_/g, " ").toLowerCase(
 const REJECTED_BY = { user: "on the phone", risk_engine: "by the risk check", server: "by Touchque" };
 
 /**
- * A phone request opened by the case code the phone showed with it (case kind 'request'): this workspace sent it, so
- * it is genuine. When, to whom, the action, where it stands, the number the phone asked for once it is over, the phone,
- * and why the phone was asked.
+ * A phone request opened by the case code the phone showed with it (case kind 'request'): this workspace sent it. When,
+ * to whom, the action, where it stands, the number the phone asked for once it is over and the phone. It is genuine,
+ * and the reasons are why the phone was asked, unless Touchque or the risk check refused it after that: then the answer
+ * says it was stopped, why and what would have passed.
  */
 function requestText(c, code) {
   const reasons = (Array.isArray(c.reasons) ? c.reasons : []).map((r) => textOf(objOf(r).text) || textOf(objOf(r).code)).filter(Boolean);
   const platform = textOf(objOf(c.phone).platform);
   const status = statusText(c.status);
   const by = status === "rejected" ? labelOf(REJECTED_BY, c.rejectedBy) : null;
+  const refused = c.outcome === "deny";
+  const stopped = refused || (by && c.rejectedBy !== "user");
   return lines([
     ["Case code", textOf(c.code) || code],
     ["Product", "2FA API"],
     ["When", when(c.at)],
     ["Who", textOf(c.externalUsername)],
     ["Action", textOf(c.action)],
-    [null, `Genuine: this workspace sent this request to the person's phone. ${notProofWho("the person")}`],
+    [null, stopped
+      ? "Stopped: this workspace sent this request to the person's phone, and it was refused after that. Nothing was approved."
+      : `Genuine: this workspace sent this request to the person's phone. ${notProofWho("the person")}`],
     ["Status", by ? `${status} ${by}` : status],
     ["Number shown", textOf(c.numberShown)],
     ["Phone", platform ? labelOf(PLATFORMS, platform) || platform : null],
-    ["Why the phone was asked", reasons.length ? sentence(cut(reasons.join("; "), 600)) : null],
+    [refused ? "Why it was refused" : "Why the phone was asked", reasons.length ? sentence(cut(reasons.join("; "), 600)) : null],
+    ["What to change", refused ? changeOf(c, c.outcome) : null],
   ]);
 }
 
-/** A case (GET /v1/cases/:code → { case }): a phone request, a Touchque Login error page or an approval decision. */
+/** A case (GET /v1/cases/:code → { case }): a phone request, a Touchque Login page, or a decision (a refusal's or any other). */
 function caseText(c, code) {
   const k = objOf(c);
   if (!Object.keys(k).length) return codeLabel(code) === "Error code" ? errorNotFound(code) : caseNotFound(code);
@@ -254,8 +268,8 @@ function helpOf(k) {
 
 /**
  * A code the person's own screen showed (POST /sso/mcp/touchque/case → { case }), with no more than that screen could
- * show. A request's or an email's case code says it is genuine and who sent it. A refusal's code says when, the app,
- * the outcome, plain reasons, what would have let it through and who can help: Touchque support for a decision of
+ * show. A request's or an email's case code says it is genuine and who sent it. A refusal's says when, the app, the
+ * outcome, that it confirms no message, plain reasons, what would have let it through and who can help: Touchque support for a decision of
  * Touchque's own, the organization's IT team for its rules. A step such as a phone approval, or a success, says nothing
  * failed; any other outcome gives its reasons and makes no claim.
  */
@@ -301,6 +315,7 @@ function ownCaseText(c, code) {
     ["When", when(k.at)],
     ["App", nameOf(k.app)],
     ["Outcome", outcome ? labelOf(OUTCOMES, outcome) || humanize(outcome) : null],
+    [null, wasStopped(outcome, shown) ? STOPPED : null],
     ["What happened", happened],
     ["What to change", change],
     ["Who can help", help],

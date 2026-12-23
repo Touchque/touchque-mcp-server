@@ -18,6 +18,7 @@ const { SDKS, FRONTEND, DEVICE_RISK, MOBILE, MOBILE_PLATFORMS, MATERIAL_BUDGET, 
 const docs = require("./docsSearch");
 const { WorkspaceError } = require("./workspace");
 const errorTracker = require("../utils/errorTracker");
+const { codeText } = require("../agent");
 const explain = require("./explain");
 
 const CATALOG = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "bundled", "features.json"), "utf8"));
@@ -135,7 +136,7 @@ const TOOLS = [
   },
   {
     name: "touchque_explain_case",
-    description: "Explains a Touchque code in plain words; its shape says which kind it is. An error code (like 7K2-P9Q-XMA; older TQ- and OR- codes still work) is what an error or a refusal showed: what happened, what to change, when and in which product. A case code (like K7P-2QX) came with a phone request or an email: whether it is genuine and where it stands. Owners and admins open their workspace's codes; anyone can open the codes their own sign-ins showed.",
+    description: "Explains a Touchque code in plain words; its shape says which kind it is. A case code (like K7P-2QX) is in Touchque's emails, on phone requests and on something that was stopped (a blocked sign-in, a refused request): whether the request or the email is genuine and where it stands, or what was stopped, why and what to change. An error code (like 7K2-P9Q-XMA; older TQ- and OR- codes still work) is on something that broke: what happened, what to change, when and in which product. Owners and admins open their workspace's codes; anyone can open the codes their own sign-ins showed.",
     inputSchema: { type: "object", properties: { code: STR }, required: ["code"] },
     annotations: { readOnlyHint: true, title: "Explain a case or error code" },
   },
@@ -418,7 +419,7 @@ Which tool:
 - How-to or concept: touchque_search_docs (one call; Turkish questions work).
 - SDK published or how to install: touchque_pick_sdk (product mobile for the Mobile SDK in the company's own app, product device_risk for Touchque Device Risk).
 - Writing an integration: touchque_generate_integration, then touchque_check_integration.
-- An error code (7K2-P9Q-XMA) an error or a refusal showed, or a case code (K7P-2QX) a phone request or an email showed: touchque_explain_case.
+- A case code (K7P-2QX) or an error code (7K2-P9Q-XMA) someone was shown: touchque_explain_case.
 - How often each action type or category was triggered, approved or refused, per day: touchque_action_type_stats.
 - Changes (action type, API key, redirect URI, test approval): only when asked; without confirm first, then confirm: true. An API key or a redirect URI then waits for the person's phone: give them the number, then touchque_wait.
 Not in this server: prices, plans and billing (ask Touchque on support.touchque.com), usage numbers and logs (dashboard → Usage; Reports → System log), changing the webhook (dashboard → 2FA API → Webhooks).`;
@@ -463,17 +464,15 @@ function describeError(err) {
       org_not_approved: "The organization has not approved this AI tool yet: an owner or admin can.",
       forbidden: "The person's role may not do this (owners and admins can).",
     };
-    // The other side's own error code when it gave one (its event has the real error), else this server's. A failure
-    // names only an error code: a case code is a request's or an email's, never a failure's.
-    const code = [err.body && err.body.caseCode, err.caseCode].find(isErrorCode);
-    const ref = code ? `\nError code: ${code}` : "";
+    // The other side's own code when it gave one (a refusal's case code; an error code, whose event has the real
+    // error), else this server's.
+    const code = [err.body && err.body.caseCode, err.caseCode].map(codeText).find(Boolean);
+    const ref = code ? `\n${code}` : "";
     return `Touchque answered ${err.status} ${err.code}: ${err.message}${hints[err.code] ? `\n${hints[err.code]}` : ""}${ref}`;
   }
-  return `Error: ${err.message}${isErrorCode(err.caseCode) ? `\nError code: ${err.caseCode}` : ""}`;
+  const code = codeText(err.caseCode);
+  return `Error: ${err.message}${code ? `\n${code}` : ""}`;
 }
-
-/** Whether a value an answer carried is an error code as shown (7K2-P9Q-XMA, or an older TQ-7K2P-9QXM / OR-7K2P-9QXM). */
-const isErrorCode = (v) => Boolean(errorTracker.readCode(v));
 
 // Names the code uses for action types, in every SDK's style (4.x and 5.0 spelling).
 function actionTypesIn(code) {
@@ -907,9 +906,10 @@ async function call(name, args, ws, core, config) {
   if (name === "touchque_check_integration") return text(await checkIntegration(ws, args, core));
 
   if (name === "touchque_explain_case") {
-    // The code's shape says which system to ask. An error code (9 characters, or an older TQ-/OR- one) is a refusal of
-    // the workspace (a decision at /v1/cases) or an error event (/v1/errors); a case code (6 characters) is a phone
-    // request's, or an older decision's or Touchque Login error page's (/v1/cases).
+    // The code's shape says which system to ask. A case code (6 characters) is a refusal's or another decision's, a
+    // phone request's or a Touchque Login page's (/v1/cases). An error code (9 characters, or an older TQ-/OR- one) is an
+    // error event (/v1/errors), or a row of the workspace that keeps it: a Touchque Login error page, an older refusal
+    // (/v1/cases).
     // The workspace's codes for its owners and admins; a code the person's own screen showed, for anyone (the SSO).
     // A code found in neither answers in words too; Touchque's other refusals stay errors.
     const askOwn = (err) => err instanceof WorkspaceError && (err.status === 404 || (err.status === 403 && (err.code === "admin_only" || err.code === "not_a_member")));
@@ -924,13 +924,13 @@ async function call(name, args, ws, core, config) {
     const event = errorTracker.parseCode(String(args.code || ""));
     if (event) {
       const formatted = errorTracker.formatCode(event);
-      // A refusal keeps its error code on the workspace's decision; any other answer ({ kind: 'error' }) is an error event.
+      // A row of the workspace that keeps this code answers a case; any other answer ({ kind: 'error' }) is an error event.
       if (errorTracker.CODE_RE.test(event)) {
-        const refusal = await ws.dash("GET", `/v1/cases/${event}`).catch((err) => {
+        const kept = await ws.dash("GET", `/v1/cases/${event}`).catch((err) => {
           if (askOwn(err)) return null;
           throw err;
         });
-        if (refusal && refusal.case) return text(explain.caseText(refusal.case, formatted));
+        if (kept && kept.case) return text(explain.caseText(kept.case, formatted));
       }
       try {
         return text(explain.errorText(((await ws.dash("GET", `/v1/errors/${event}`)) || {}).event));
@@ -941,7 +941,7 @@ async function call(name, args, ws, core, config) {
       }
     }
     const c = String(args.code || "").trim().toUpperCase();
-    if (!/^[A-Z0-9]{3}-?[A-Z0-9]{3}$/.test(c)) return fail("An error code (what failed) looks like 7K2-P9Q-XMA, older ones TQ-7K2P-9QXM; a case code (a phone request's or an email's) looks like K7P-2QX.");
+    if (!/^[A-Z0-9]{3}-?[A-Z0-9]{3}$/.test(c)) return fail("A case code looks like K7P-2QX; an error code like 7K2-P9Q-XMA (older TQ- and OR- codes still work).");
     const code = c.includes("-") ? c : `${c.slice(0, 3)}-${c.slice(3)}`;
     try {
       return text(explain.caseText(((await ws.dash("GET", `/v1/cases/${encodeURIComponent(code)}`)) || {}).case, code));

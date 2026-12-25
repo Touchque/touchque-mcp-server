@@ -973,6 +973,7 @@ async function call(name, args, ws, core, config) {
     const c = changes.get(id);
     if (c) {
       if (c.gid !== ws.claims.gid) return fail("No such change waiting.");
+      errorTracker.waiting();
       const outcome = await Promise.race([c.promise, new Promise((r) => setTimeout(() => r(null), 25000))]);
       if (!outcome) return text(`${c.label}: still waiting for the phone. Call touchque_wait again.`);
       changes.delete(id);

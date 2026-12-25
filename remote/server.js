@@ -43,6 +43,18 @@ errorTracker.configure({
   resolveActor: (req) => (req.mcpClaims ? { type: "member", userId: req.mcpClaims.sub || null, orgId: req.mcpClaims.org_id || null } : { type: "anonymous" }),
 });
 
+// Every call comes to this one address: its request times are counted by the
+// JSON-RPC method and, for a tool, by the tool (req.tqTimingName). Only names
+// this server knows, never one as the caller wrote it.
+const METHODS = new Set(["initialize", "notifications/initialized", "ping", "tools/list", "tools/call", "prompts/list", "prompts/get", "resources/list", "resources/read"]);
+const TOOL_NAMES = new Set(tools.TOOLS.map((t) => t.name));
+
+function timingName(body) {
+  if (!body || !METHODS.has(body.method)) return undefined;
+  const tool = body.method === "tools/call" && body.params ? body.params.name : null;
+  return TOOL_NAMES.has(tool) ? tool : body.method;
+}
+
 // What every answer should follow. The member's own facts are added below it
 // at initialize (instructionsFor), so a question about them needs no tool.
 const ROUTING = `Touchque MCP. Answer in the person's language, in a few lines; do not narrate tool calls.
@@ -181,6 +193,7 @@ function createApp(config = loadConfig(), { verify = null } = {}) {
       return unauthorized(res, err);
     }
     req.mcpClaims = auth.claims;
+    req.tqTimingName = timingName(req.body);
     const isInit = (m) => m && m.method === "initialize";
     const initializing = Array.isArray(req.body) ? req.body.some(isInit) : isInit(req.body);
     const instructions = initializing ? await instructionsFor(createWorkspace(config, auth)) : ROUTING;

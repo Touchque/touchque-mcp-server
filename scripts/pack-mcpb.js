@@ -4,6 +4,8 @@
 // runtime dependencies, packed by the official mcpb CLI. With MCPB_SIGN_CERT
 // and MCPB_SIGN_KEY (PEM paths; MCPB_SIGN_INTERMEDIATE optional) the bundle is
 // signed and the signature checked. Run: npm run pack:mcpb
+// Our error tracking package is the remote server's alone (vendor/): the bundle
+// neither uses it nor carries it.
 const { execFileSync } = require("child_process");
 const fs = require("fs");
 const os = require("os");
@@ -22,6 +24,13 @@ try {
     if (fs.existsSync(path.join(root, f))) fs.copyFileSync(path.join(root, f), path.join(build, f));
   }
   fs.cpSync(path.join(root, "bundled"), path.join(build, "bundled"), { recursive: true });
+  for (const f of ["package.json", "package-lock.json"]) {
+    const file = path.join(build, f);
+    const json = JSON.parse(fs.readFileSync(file, "utf8"));
+    for (const deps of [json.dependencies, json.packages && json.packages[""].dependencies]) if (deps) delete deps["@touchque/errors"];
+    if (json.packages) delete json.packages["node_modules/@touchque/errors"];
+    fs.writeFileSync(file, `${JSON.stringify(json, null, 2)}\n`);
+  }
   run("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], build);
   const out = path.join(root, "dist", `touchque-mcp-server-${version}.mcpb`);
   fs.mkdirSync(path.dirname(out), { recursive: true });

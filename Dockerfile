@@ -6,6 +6,8 @@ ENV NODE_ENV=production
 WORKDIR /app
 
 COPY package.json package-lock.json ./
+# Our own packages, installed from files (package.json: file:vendor/…).
+COPY vendor ./vendor
 RUN npm ci --omit=dev && npm cache clean --force
 
 COPY . .

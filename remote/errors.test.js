@@ -177,6 +177,40 @@ test("answers carry the request id, a valid incoming one kept", async () => {
   }
 });
 
+test("request times: each tool and method apart, only by names of this server's own; a call refused for its token under the address alone", async () => {
+  const verify = async (req) => {
+    if (!req.get("authorization")) throw Object.assign(new Error("no"), { status: 401, code: "invalid_token" });
+    return { token: "t", scopes: ["touchque:read"], claims: { sub: "u1", gid: "g1", org_id: "o1" } };
+  };
+  const app = createApp(loadConfig({ TOUCHQUE_MCP_SECRET: "s".repeat(40), TOUCHQUE_MCP_RESOURCE: "https://api.example.com/mcp" }), { verify: Object.assign(verify, { ready: async () => ({ ok: true, checks: {} }), close: async () => {} }) });
+  const srv = app.listen(0);
+  errorTracker._internals._reset();
+  errorTracker.configure({ url: "http://127.0.0.1:9", secret: "x".repeat(40) });
+  const call = (method, params, headers = { authorization: "Bearer t" }) => fetch(`http://localhost:${srv.address().port}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  }).then((r) => r.text());
+  try {
+    await call("tools/list");
+    await call("tools/call", { name: "touchque_pick_sdk", arguments: { platform: "node" } });
+    await call("tools/call", { name: "a name nobody has", arguments: {} });
+    await call("whatever/this is");
+    await call("tools/list", undefined, {});
+    await fetch(`http://localhost:${srv.address().port}/health`).then((r) => r.text());
+    errorTracker._internals.sendTimes();
+    const { event } = errorTracker._internals.queue.find((q) => q.event.kind === "perf");
+    assert.deepEqual(event.routes.map((r) => `${r.method} ${r.route} ${r.count}`).sort(), [
+      "POST /mcp 2", "POST /mcp tools/call 1", "POST /mcp tools/list 1", "POST /mcp touchque_pick_sdk 1",
+    ]);
+    assert.ok(event.routes.every((r) => r.errors === 0));
+  } finally {
+    srv.close();
+    errorTracker._internals._reset();
+    errorTracker.configure({ url: null, secret: null });
+  }
+});
+
 const explainCase = async (code, ws) => (await callTool("touchque_explain_case", { code }, ws, {}, cfg));
 const ERROR_NOT_FOUND = "No error with the code 7K2-P9Q-XMA in this workspace or among your own sign-ins. Codes Touchque shows can be opened by Touchque support (support.touchque.com).";
 const CASE_NOT_FOUND = "The case code K7P-2QX is not in this workspace or among your own sign-ins. If it came with a phone request or an email, that does not say whether it is genuine: the IT team of the organization that sent it confirms it with this code (dashboard → the organization → Look up a case), and Touchque support (support.touchque.com) confirms Touchque's own. Until then, do not approve the request or open the email's links. If it was shown when something was stopped, the same team can say why. Check the code with the person who saw it.";
